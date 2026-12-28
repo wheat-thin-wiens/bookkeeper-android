@@ -24,6 +24,12 @@ enum class PdfLayoutMode {
     PAGINATED,
 }
 
+enum class LibrarySortOption {
+    TITLE,
+    AUTHOR_LAST_NAME,
+    RECENTLY_ADDED,
+}
+
 data class ReaderPreferences(
     val pdfLayoutMode: PdfLayoutMode = PdfLayoutMode.CONTINUOUS,
     val pdfInvertInDarkMode: Boolean = false,
@@ -49,6 +55,7 @@ class ServerConfigStore @Inject constructor(
         val PDF_LAYOUT_MODE = stringPreferencesKey("pdf_layout_mode")
         val PDF_INVERT_DARK = booleanPreferencesKey("pdf_invert_dark")
         val EPUB_FONT_SCALE = floatPreferencesKey("epub_font_scale")
+        val LIBRARY_SORT_OPTION = stringPreferencesKey("library_sort_option")
     }
 
     val sessionMetadata: Flow<SessionMetadata> = context.configDataStore.data.map { prefs ->
@@ -68,6 +75,12 @@ class ServerConfigStore @Inject constructor(
             pdfInvertInDarkMode = prefs[Keys.PDF_INVERT_DARK] ?: false,
             epubFontScale = prefs[Keys.EPUB_FONT_SCALE] ?: 1.0f,
         )
+    }
+
+    val librarySortOption: Flow<LibrarySortOption> = context.configDataStore.data.map { prefs ->
+        prefs[Keys.LIBRARY_SORT_OPTION]
+            ?.let { runCatching { LibrarySortOption.valueOf(it) }.getOrNull() }
+            ?: LibrarySortOption.TITLE
     }
 
     suspend fun getServerUrl(): String =
@@ -109,6 +122,12 @@ class ServerConfigStore @Inject constructor(
     suspend fun setEpubFontScale(scale: Float) {
         context.configDataStore.edit { prefs ->
             prefs[Keys.EPUB_FONT_SCALE] = scale.coerceIn(0.75f, 2.5f)
+        }
+    }
+
+    suspend fun setLibrarySortOption(option: LibrarySortOption) {
+        context.configDataStore.edit { prefs ->
+            prefs[Keys.LIBRARY_SORT_OPTION] = option.name
         }
     }
 

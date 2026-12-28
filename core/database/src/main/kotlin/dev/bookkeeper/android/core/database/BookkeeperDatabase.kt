@@ -4,6 +4,8 @@ import android.content.Context
 import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -29,7 +31,7 @@ import javax.inject.Singleton
         BookmarkEntity::class,
         AnnotationEntity::class,
     ],
-    version = 1,
+    version = 2,
     exportSchema = false,
 )
 abstract class BookkeeperDatabase : RoomDatabase() {
@@ -38,6 +40,15 @@ abstract class BookkeeperDatabase : RoomDatabase() {
     abstract fun readingProgressDao(): ReadingProgressDao
     abstract fun bookmarkDao(): BookmarkDao
     abstract fun annotationDao(): AnnotationDao
+
+    companion object {
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE books ADD COLUMN authorSortName TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE books ADD COLUMN createdAt TEXT NOT NULL DEFAULT ''")
+            }
+        }
+    }
 }
 
 @Module
@@ -50,7 +61,9 @@ object DatabaseModule {
             context,
             BookkeeperDatabase::class.java,
             "bookkeeper.db",
-        ).build()
+        )
+            .addMigrations(BookkeeperDatabase.MIGRATION_1_2)
+            .build()
 
     @Provides fun provideBookDao(db: BookkeeperDatabase): BookDao = db.bookDao()
     @Provides fun provideDownloadedFileDao(db: BookkeeperDatabase): DownloadedFileDao = db.downloadedFileDao()

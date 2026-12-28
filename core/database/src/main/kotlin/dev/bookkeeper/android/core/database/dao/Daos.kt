@@ -90,6 +90,9 @@ interface ReadingProgressDao {
     @Query("UPDATE reading_progress SET pendingSync = 0 WHERE bookId = :bookId")
     suspend fun markSynced(bookId: String)
 
+    @Query("DELETE FROM reading_progress WHERE bookId = :bookId")
+    suspend fun deleteByBookId(bookId: String)
+
     @Query("DELETE FROM reading_progress")
     suspend fun clearAll()
 }
@@ -117,6 +120,9 @@ interface BookmarkDao {
     @Query("DELETE FROM bookmarks WHERE bookId = :bookId AND pendingSync = 0 AND pendingDelete = 0")
     suspend fun clearSyncedForBook(bookId: String)
 
+    @Query("DELETE FROM bookmarks WHERE bookId = :bookId")
+    suspend fun deleteAllForBook(bookId: String)
+
     @Query("DELETE FROM bookmarks")
     suspend fun clearAll()
 }
@@ -143,6 +149,9 @@ interface AnnotationDao {
 
     @Query("DELETE FROM annotations WHERE bookId = :bookId AND pendingSync = 0 AND pendingDelete = 0")
     suspend fun clearSyncedForBook(bookId: String)
+
+    @Query("DELETE FROM annotations WHERE bookId = :bookId")
+    suspend fun deleteAllForBook(bookId: String)
 
     @Query("DELETE FROM annotations")
     suspend fun clearAll()

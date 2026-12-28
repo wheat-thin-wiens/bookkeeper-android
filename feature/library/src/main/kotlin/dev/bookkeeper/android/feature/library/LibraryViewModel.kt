@@ -12,21 +12,21 @@ import dev.bookkeeper.android.core.network.ApiResult
 import dev.bookkeeper.android.core.network.AssetUrlProvider
 import dev.bookkeeper.android.core.network.generated.apis.DefaultApi
 import dev.bookkeeper.android.core.network.generated.models.Book
-import dev.bookkeeper.android.core.network.generated.models.Shelf
 import dev.bookkeeper.android.core.network.safeApiCall
+import dev.bookkeeper.android.core.storage.LibrarySortOption
+import dev.bookkeeper.android.core.storage.ServerConfigStore
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import java.util.UUID
 import javax.inject.Inject
 
 enum class LibraryFilter {
     ALL,
     READING,
+    READING_LIST,
     DOWNLOADED,
 }
 
@@ -44,9 +44,8 @@ data class LibraryBookItem(
 
 data class LibraryUiState(
     val books: List<LibraryBookItem> = emptyList(),
-    val shelves: List<Shelf> = emptyList(),
     val selectedFilter: LibraryFilter = LibraryFilter.ALL,
-    val selectedShelfId: String? = null,
+    val sortOption: LibrarySortOption = LibrarySortOption.TITLE,
     val searchQuery: String = "",
     val isRefreshing: Boolean = false,
     val error: String? = null,
@@ -59,14 +58,13 @@ class LibraryViewModel @Inject constructor(
     private val downloadedFileDao: DownloadedFileDao,
     private val progressDao: ReadingProgressDao,
     private val assetUrlProvider: AssetUrlProvider,
+    private val serverConfigStore: ServerConfigStore,
 ) : ViewModel() {
 
     private val _filter = MutableStateFlow(LibraryFilter.ALL)
-    private val _selectedShelfId = MutableStateFlow<String?>(null)
-    private val _shelfBookIds = MutableStateFlow<Set<String>?>(null)
+    private val _readingListOrder = MutableStateFlow<List<String>>(emptyList())
     private val _searchQuery = MutableStateFlow("")
     private val _searchResultIds = MutableStateFlow<List<String>?>(null)
-    private val _shelves = MutableStateFlow<List<Shelf>>(emptyList())
     private val _isRefreshing = MutableStateFlow(false)
     private val _error = MutableStateFlow<String?>(null)
 
@@ -86,24 +84,31 @@ class LibraryViewModel @Inject constructor(
 
     private val filterState = combine(
         _filter,
-        _selectedShelfId,
-        _shelfBookIds,
         _searchQuery,
         _searchResultIds,
-    ) { filter, shelfId, shelfIds, query, searchIds ->
-        FilterSnapshot(filter, shelfId, shelfIds, query, searchIds)
+    ) { filter, query, searchIds ->
+        FilterSnapshot(filter, query, searchIds)
+    }
+
+    private val remoteMeta = combine(
+        _readingListOrder,
+        serverConfigStore.librarySortOption,
+        _isRefreshing,
+        _error,
+    ) { readingListOrder, sortOption, refreshing, error ->
+        RemoteMeta(readingListOrder, sortOption, refreshing, error)
     }
 
     val uiState: StateFlow<LibraryUiState> = combine(
         localData,
         filterState,
-        _shelves,
-        _isRefreshing,
-        _error,
-    ) { local, filters, shelves, refreshing, error ->
-        val items = local.books.map { entity ->
+        remoteMeta,
+    ) { local, filters, meta ->
+        val readingListRank = meta.readingListOrder.withIndex().associate { (index, id) -> id to index }
+
+        val entries = local.books.map { entity ->
             val prog = local.progressByBook[entity.id]
-            LibraryBookItem(
+            entity to LibraryBookItem(
                 id = entity.id,
                 title = entity.title,
                 authors = entity.authorsSummary,
@@ -116,12 +121,12 @@ class LibraryViewModel @Inject constructor(
             )
         }
 
-        val filtered = items.filter { item ->
-            val matchesShelf = filters.shelfBookIds == null || item.id in filters.shelfBookIds
+        val filtered = entries.filter { (_, item) ->
             val matchesFilter = when (filters.filter) {
                 LibraryFilter.ALL -> true
                 LibraryFilter.DOWNLOADED -> item.isDownloaded
                 LibraryFilter.READING -> (item.progress ?: 0f) > 0f && (item.progress ?: 0f) < 1f
+                LibraryFilter.READING_LIST -> item.id in readingListRank
             }
             val matchesSearch = when {
                 filters.searchQuery.isBlank() -> true
@@ -129,17 +134,23 @@ class LibraryViewModel @Inject constructor(
                 else -> item.title.contains(filters.searchQuery, ignoreCase = true) ||
                     item.authors.contains(filters.searchQuery, ignoreCase = true)
             }
-            matchesShelf && matchesFilter && matchesSearch
+            matchesFilter && matchesSearch
         }
 
+        val ordered = when {
+            filters.filter == LibraryFilter.READING_LIST -> {
+                filtered.sortedBy { (_, item) -> readingListRank[item.id] ?: Int.MAX_VALUE }
+            }
+            else -> sortBookEntries(filtered, meta.sortOption)
+        }.map { it.second }
+
         LibraryUiState(
-            books = filtered,
-            shelves = shelves,
+            books = ordered,
             selectedFilter = filters.filter,
-            selectedShelfId = filters.selectedShelfId,
+            sortOption = meta.sortOption,
             searchQuery = filters.searchQuery,
-            isRefreshing = refreshing,
-            error = error,
+            isRefreshing = meta.isRefreshing,
+            error = meta.error,
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), LibraryUiState())
 
@@ -152,15 +163,29 @@ class LibraryViewModel @Inject constructor(
             _isRefreshing.value = true
             _error.value = null
 
-            val booksResult = safeApiCall { api.listBooks(limit = 200, offset = 0) }
-            when (booksResult) {
-                is ApiResult.Success -> {
-                    val entities = booksResult.data.items.map { it.toEntity() }
-                    bookDao.upsertAll(entities)
+            val allBooks = mutableListOf<BookEntity>()
+            var offset = 0
+            val pageSize = 100
+            var fetchFailed = false
+            while (true) {
+                when (val booksResult = safeApiCall { api.listBooks(limit = pageSize, offset = offset) }) {
+                    is ApiResult.Success -> {
+                        val pageItems = booksResult.data.items
+                        allBooks.addAll(pageItems.map { it.toEntity() })
+                        offset += pageItems.size
+                        if (pageItems.isEmpty() || offset >= booksResult.data.total) {
+                            break
+                        }
+                    }
+                    is ApiResult.Failure -> {
+                        _error.value = booksResult.message
+                        fetchFailed = true
+                        break
+                    }
                 }
-                is ApiResult.Failure -> {
-                    _error.value = booksResult.message
-                }
+            }
+            if (!fetchFailed) {
+                bookDao.upsertAll(allBooks)
             }
 
             val progressResult = safeApiCall { api.listReadingProgress(limit = 100, offset = 0) }
@@ -182,9 +207,14 @@ class LibraryViewModel @Inject constructor(
                 progressDao.upsertAll(entities)
             }
 
-            val shelvesResult = safeApiCall { api.listShelves() }
-            if (shelvesResult is ApiResult.Success) {
-                _shelves.value = shelvesResult.data.items
+            val readingListResult = safeApiCall { api.listReadingList() }
+            if (readingListResult is ApiResult.Success) {
+                val sorted = readingListResult.data.items.sortedBy { it.position }
+                _readingListOrder.value = sorted.map { it.bookId.toString() }
+                val listBooks = sorted.mapNotNull { it.book?.toEntity() }
+                if (listBooks.isNotEmpty()) {
+                    bookDao.upsertAll(listBooks)
+                }
             }
 
             _isRefreshing.value = false
@@ -193,26 +223,11 @@ class LibraryViewModel @Inject constructor(
 
     fun selectFilter(filter: LibraryFilter) {
         _filter.value = filter
-        _selectedShelfId.value = null
-        _shelfBookIds.value = null
     }
 
-    fun selectShelf(shelfId: String?) {
-        _selectedShelfId.value = shelfId
-        if (shelfId == null) {
-            _shelfBookIds.value = null
-            return
-        }
-        _filter.value = LibraryFilter.ALL
+    fun selectSortOption(option: LibrarySortOption) {
         viewModelScope.launch {
-            when (val result = safeApiCall { api.getShelf(UUID.fromString(shelfId)) }) {
-                is ApiResult.Success -> {
-                    _shelfBookIds.value = result.data.books.map { it.id.toString() }.toSet()
-                }
-                is ApiResult.Failure -> {
-                    _error.value = result.message
-                }
-            }
+            serverConfigStore.setLibrarySortOption(option)
         }
     }
 
@@ -246,11 +261,62 @@ class LibraryViewModel @Inject constructor(
 
     private data class FilterSnapshot(
         val filter: LibraryFilter,
-        val selectedShelfId: String?,
-        val shelfBookIds: Set<String>?,
         val searchQuery: String,
         val searchResultIds: List<String>?,
     )
+
+    private data class RemoteMeta(
+        val readingListOrder: List<String>,
+        val sortOption: LibrarySortOption,
+        val isRefreshing: Boolean,
+        val error: String?,
+    )
+}
+
+internal fun sortBookEntries(
+    entries: List<Pair<BookEntity, LibraryBookItem>>,
+    sortOption: LibrarySortOption,
+): List<Pair<BookEntity, LibraryBookItem>> = when (sortOption) {
+    LibrarySortOption.TITLE -> entries.sortedWith(
+        compareBy(String.CASE_INSENSITIVE_ORDER) { (entity, _) ->
+            entity.sortTitle.ifBlank { entity.title }
+        }
+    )
+    LibrarySortOption.AUTHOR_LAST_NAME -> entries.sortedWith(
+        compareBy<Pair<BookEntity, LibraryBookItem>> { (entity, _) ->
+            authorLastNameSortKey(entity).isEmpty()
+        }
+            .thenBy(String.CASE_INSENSITIVE_ORDER) { (entity, _) ->
+                authorLastNameSortKey(entity)
+            }
+            .thenBy(String.CASE_INSENSITIVE_ORDER) { (entity, _) ->
+                entity.sortTitle.ifBlank { entity.title }
+            }
+    )
+    LibrarySortOption.RECENTLY_ADDED -> entries.sortedWith(
+        compareByDescending<Pair<BookEntity, LibraryBookItem>> { (entity, _) ->
+            entity.createdAt.ifBlank { entity.updatedAt }
+        }
+            .thenBy(String.CASE_INSENSITIVE_ORDER) { (entity, _) ->
+                entity.sortTitle.ifBlank { entity.title }
+            }
+    )
+}
+
+internal fun authorLastNameSortKey(entity: BookEntity): String {
+    val serverSortName = entity.authorSortName.trim()
+    if (serverSortName.isNotEmpty()) return serverSortName
+
+    val primaryAuthor = entity.authorsSummary
+        .substringBefore(",")
+        .trim()
+    if (primaryAuthor.isEmpty()) return ""
+
+    val parts = primaryAuthor.split(Regex("\\s+")).filter { it.isNotEmpty() }
+    if (parts.size <= 1) return primaryAuthor
+    val lastName = parts.last()
+    val givenNames = parts.dropLast(1).joinToString(" ")
+    return "$lastName, $givenNames"
 }
 
 fun Book.toEntity(): BookEntity {
@@ -273,6 +339,7 @@ fun Book.toEntity(): BookEntity {
         seriesIndex = seriesIndex,
         hasCover = hasCover,
         authorsSummary = authors.joinToString(", ") { it.name },
+        authorSortName = authors.firstOrNull()?.sortName.orEmpty(),
         tagsSummary = tags.joinToString(", "),
         primaryFileId = primary?.id?.toString(),
         primaryFileSha256 = primary?.sha256,
@@ -280,6 +347,7 @@ fun Book.toEntity(): BookEntity {
         primaryFileSizeBytes = primary?.sizeBytes,
         primaryFilePageCount = primary?.pageCount,
         primaryFileName = primary?.originalFilename,
+        createdAt = createdAt,
         updatedAt = updatedAt,
     )
 }

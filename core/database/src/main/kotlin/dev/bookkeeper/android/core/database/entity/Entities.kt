@@ -21,6 +21,7 @@ data class BookEntity(
     val seriesIndex: Double? = null,
     val hasCover: Boolean = false,
     val authorsSummary: String = "",
+    val authorSortName: String = "",
     val tagsSummary: String = "",
     val primaryFileId: String? = null,
     val primaryFileSha256: String? = null,
@@ -28,6 +29,7 @@ data class BookEntity(
     val primaryFileSizeBytes: Long? = null,
     val primaryFilePageCount: Int? = null,
     val primaryFileName: String? = null,
+    val createdAt: String = "",
     val updatedAt: String = "",
 )
 

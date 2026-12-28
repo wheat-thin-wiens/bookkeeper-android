@@ -7,8 +7,11 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import dev.bookkeeper.android.core.database.dao.BookDao
+import dev.bookkeeper.android.core.database.entity.BookEntity
 import dev.bookkeeper.android.core.network.ApiResult
 import dev.bookkeeper.android.core.network.generated.apis.DefaultApi
+import dev.bookkeeper.android.core.network.generated.models.Book
 import dev.bookkeeper.android.core.network.generated.models.IngestResult
 import dev.bookkeeper.android.core.network.safeApiCall
 import kotlinx.coroutines.Dispatchers
@@ -38,6 +41,7 @@ data class IngestUiState(
 class IngestViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
     private val api: DefaultApi,
+    private val bookDao: BookDao,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(IngestUiState())
@@ -65,6 +69,7 @@ class IngestViewModel @Inject constructor(
                     }
                     is ApiResult.Success -> {
                         val ingest = result.data
+                        bookDao.upsert(ingest.book.toEntity())
                         val status = if (ingest.duplicate) {
                             "Already in library: ${ingest.book.title}"
                         } else {
@@ -115,12 +120,73 @@ class IngestViewModel @Inject constructor(
         }
     }
 
+    fun resetEmbeddedHighlights() {
+        val bookId = _uiState.value.pendingHighlightImportBookId ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isUploading = true, error = null) }
+            when (val result = safeApiCall { api.deleteAllAnnotations(bookId) }) {
+                is ApiResult.Failure -> {
+                    _uiState.update {
+                        it.copy(
+                            isUploading = false,
+                            pendingHighlightImportBookId = null,
+                            embeddedHighlightCount = 0,
+                            error = result.message,
+                        )
+                    }
+                }
+                is ApiResult.Success -> {
+                    _uiState.update {
+                        it.copy(
+                            isUploading = false,
+                            pendingHighlightImportBookId = null,
+                            embeddedHighlightCount = 0,
+                            statusMessage = "Stripped embedded PDF highlights",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     fun dismissHighlightPrompt() {
         _uiState.update { it.copy(pendingHighlightImportBookId = null, embeddedHighlightCount = 0) }
     }
 
     fun clearMessage() {
         _uiState.update { it.copy(statusMessage = null, error = null) }
+    }
+
+    private fun Book.toEntity(): BookEntity {
+        val primary = files.firstOrNull { it.format.equals("pdf", ignoreCase = true) }
+            ?: files.firstOrNull()
+        return BookEntity(
+            id = id.toString(),
+            title = title,
+            sortTitle = sortTitle,
+            subtitle = subtitle,
+            description = description,
+            publisher = publisher,
+            publishedDate = publishedDate,
+            language = language,
+            isbn10 = isbn10,
+            isbn13 = isbn13,
+            seriesId = series?.id?.toString(),
+            seriesName = series?.name,
+            seriesIndex = seriesIndex,
+            hasCover = hasCover,
+            authorsSummary = authors.joinToString(", ") { it.name },
+            authorSortName = authors.firstOrNull()?.sortName.orEmpty(),
+            tagsSummary = tags.joinToString(", "),
+            primaryFileId = primary?.id?.toString(),
+            primaryFileSha256 = primary?.sha256,
+            primaryFileFormat = primary?.format,
+            primaryFileSizeBytes = primary?.sizeBytes,
+            primaryFilePageCount = primary?.pageCount,
+            primaryFileName = primary?.originalFilename,
+            createdAt = createdAt,
+            updatedAt = updatedAt,
+        )
     }
 
     private fun copyUriToTempFile(uri: Uri): File? {
