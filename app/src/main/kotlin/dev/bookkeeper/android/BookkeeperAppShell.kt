@@ -16,13 +16,17 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -32,10 +36,12 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import dev.bookkeeper.android.core.network.isLocalNetworkUrl
 import dev.bookkeeper.android.core.ui.components.LoadingState
 import dev.bookkeeper.android.feature.auth.AuthViewModel
 import dev.bookkeeper.android.feature.auth.LoginScreen
 import dev.bookkeeper.android.feature.auth.SettingsScreen
+import dev.bookkeeper.android.feature.auth.rememberLocalNetworkPermissionState
 import dev.bookkeeper.android.feature.book.BookDetailScreen
 import dev.bookkeeper.android.feature.ingest.ImportPdfHighlightsDialog
 import dev.bookkeeper.android.feature.ingest.IngestViewModel
@@ -97,12 +103,39 @@ private fun AuthenticatedApp(
     val destination = backStackEntry?.destination
     val snackbarHostState = remember { SnackbarHostState() }
     val ingestState by ingestViewModel.uiState.collectAsStateWithLifecycle()
+    val settingsState by authViewModel.settingsState.collectAsStateWithLifecycle()
+    val serverUrl = settingsState.session.serverUrl
+    val isLocalServer = remember(serverUrl) { isLocalNetworkUrl(serverUrl) }
+    var autoPromptedLocalNetwork by remember(serverUrl) { mutableStateOf(false) }
+    val localNetworkPermission = rememberLocalNetworkPermissionState()
 
     val documentPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
             ingestViewModel.uploadDocument(uri)
+        }
+    }
+
+    LaunchedEffect(isLocalServer, localNetworkPermission.isGranted, localNetworkPermission.hasRequested) {
+        if (!isLocalServer || localNetworkPermission.isGranted) return@LaunchedEffect
+        if (!autoPromptedLocalNetwork) {
+            autoPromptedLocalNetwork = true
+            localNetworkPermission.requestPermission()
+        } else if (localNetworkPermission.hasRequested) {
+            val result = snackbarHostState.showSnackbar(
+                message = "Allow local network access to reach your Bookkeeper server.",
+                actionLabel = if (localNetworkPermission.isPermanentlyDenied) "Settings" else "Allow",
+                withDismissAction = true,
+                duration = SnackbarDuration.Long,
+            )
+            if (result == SnackbarResult.ActionPerformed) {
+                if (localNetworkPermission.isPermanentlyDenied) {
+                    localNetworkPermission.openSettings()
+                } else {
+                    localNetworkPermission.requestPermission()
+                }
+            }
         }
     }
 

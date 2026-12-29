@@ -12,12 +12,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoStories
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Router
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.Button
@@ -28,7 +30,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -42,7 +46,13 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.bookkeeper.android.core.network.isLocalNetworkUrl
 import dev.bookkeeper.android.core.ui.components.ErrorBanner
+
+private enum class PendingLoginAction {
+    CHECK_SERVER,
+    SUBMIT_CREDENTIALS,
+}
 
 @Composable
 fun LoginScreen(
@@ -51,6 +61,42 @@ fun LoginScreen(
 ) {
     val state by viewModel.loginState.collectAsStateWithLifecycle()
     var showPassword by remember { mutableStateOf(false) }
+    var pendingAction by remember { mutableStateOf<PendingLoginAction?>(null) }
+
+    val localNetworkPermission = rememberLocalNetworkPermissionState { granted ->
+        val action = pendingAction
+        pendingAction = null
+        if (granted) {
+            viewModel.clearLoginError()
+            when (action) {
+                PendingLoginAction.CHECK_SERVER -> viewModel.checkServer()
+                PendingLoginAction.SUBMIT_CREDENTIALS -> viewModel.submitCredentials()
+                null -> Unit
+            }
+        } else if (action != null) {
+            viewModel.onLocalNetworkPermissionDenied()
+        }
+    }
+
+    val isLocalUrl = remember(state.serverUrl) { isLocalNetworkUrl(state.serverUrl) }
+
+    fun runWithLocalNetworkCheck(action: PendingLoginAction) {
+        if (isLocalUrl && !localNetworkPermission.isGranted) {
+            pendingAction = action
+            if (localNetworkPermission.isPermanentlyDenied) {
+                pendingAction = null
+                viewModel.onLocalNetworkPermissionDenied()
+                localNetworkPermission.openSettings()
+            } else {
+                localNetworkPermission.requestPermission()
+            }
+            return
+        }
+        when (action) {
+            PendingLoginAction.CHECK_SERVER -> viewModel.checkServer()
+            PendingLoginAction.SUBMIT_CREDENTIALS -> viewModel.submitCredentials()
+        }
+    }
 
     Scaffold(modifier = modifier.fillMaxSize()) { padding ->
         Column(
@@ -119,11 +165,28 @@ fun LoginScreen(
                     horizontalArrangement = Arrangement.End,
                 ) {
                     OutlinedButton(
-                        onClick = viewModel::checkServer,
+                        onClick = { runWithLocalNetworkCheck(PendingLoginAction.CHECK_SERVER) },
                         enabled = !state.isLoading && state.serverUrl.isNotBlank(),
                     ) {
                         Text(if (state.serverVerified) "Re-check Server" else "Test Connection")
                     }
+                }
+
+                if (!localNetworkPermission.isGranted && (isLocalUrl || state.error != null)) {
+                    Spacer(Modifier.height(12.dp))
+                    LocalNetworkPermissionCard(
+                        isLocalUrl = isLocalUrl,
+                        isPermanentlyDenied = localNetworkPermission.isPermanentlyDenied,
+                        onAllowClick = {
+                            if (localNetworkPermission.isPermanentlyDenied) {
+                                localNetworkPermission.openSettings()
+                            } else {
+                                localNetworkPermission.requestPermission()
+                            }
+                        },
+                        onOpenSettingsClick = localNetworkPermission::openSettings,
+                        showSettingsFallback = localNetworkPermission.hasRequested && !localNetworkPermission.isPermanentlyDenied,
+                    )
                 }
 
                 Spacer(Modifier.height(12.dp))
@@ -157,14 +220,16 @@ fun LoginScreen(
                         keyboardType = KeyboardType.Password,
                         imeAction = ImeAction.Done,
                     ),
-                    keyboardActions = KeyboardActions(onDone = { viewModel.submitCredentials() }),
+                    keyboardActions = KeyboardActions(
+                        onDone = { runWithLocalNetworkCheck(PendingLoginAction.SUBMIT_CREDENTIALS) },
+                    ),
                     modifier = Modifier.fillMaxWidth(),
                 )
 
                 Spacer(Modifier.height(24.dp))
 
                 Button(
-                    onClick = viewModel::submitCredentials,
+                    onClick = { runWithLocalNetworkCheck(PendingLoginAction.SUBMIT_CREDENTIALS) },
                     enabled = !state.isLoading &&
                         state.serverUrl.isNotBlank() &&
                         state.username.isNotBlank() &&
@@ -182,6 +247,64 @@ fun LoginScreen(
                     } else {
                         Text(if (state.needsSetup) "Create Admin & Sign In" else "Sign In")
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LocalNetworkPermissionCard(
+    isLocalUrl: Boolean,
+    isPermanentlyDenied: Boolean,
+    showSettingsFallback: Boolean,
+    onAllowClick: () -> Unit,
+    onOpenSettingsClick: () -> Unit,
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Router,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                )
+                Text(
+                    text = if (isLocalUrl) "Local network access required" else "Connecting to a local server?",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                )
+            }
+            Text(
+                text = if (isPermanentlyDenied) {
+                    "Local network permission is currently blocked. Enable Nearby devices in App Settings to reach servers on your home network."
+                } else {
+                    "Allow Bookkeeper to find and connect to servers on your local network."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                if (showSettingsFallback) {
+                    TextButton(onClick = onOpenSettingsClick) {
+                        Text("Settings")
+                    }
+                }
+                TextButton(onClick = onAllowClick) {
+                    Text(if (isPermanentlyDenied) "Open Settings" else "Allow")
                 }
             }
         }

@@ -104,6 +104,18 @@ class AuthViewModel @Inject constructor(
         _loginState.update { it.copy(password = value, error = null) }
     }
 
+    fun onLocalNetworkPermissionDenied() {
+        _loginState.update {
+            it.copy(
+                error = "Local network access is required to connect to a server on your home network.",
+            )
+        }
+    }
+
+    fun clearLoginError() {
+        _loginState.update { it.copy(error = null) }
+    }
+
     fun checkServer() {
         val rawUrl = _loginState.value.serverUrl.trim()
         if (rawUrl.isEmpty()) {

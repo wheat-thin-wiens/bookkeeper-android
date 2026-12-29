@@ -36,6 +36,7 @@ fun SettingsScreen(
     modifier: Modifier = Modifier,
 ) {
     val state by viewModel.settingsState.collectAsStateWithLifecycle()
+    val localNetworkPermission = rememberLocalNetworkPermissionState()
 
     LaunchedEffect(Unit) {
         viewModel.refreshStorageStats()
@@ -61,6 +62,48 @@ fun SettingsScreen(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 12.dp),
+                ) {
+                    Text("Local network access", style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        text = if (localNetworkPermission.isGranted) {
+                            "Allowed for servers on your home network"
+                        } else {
+                            "Required to reach servers on your home Wi-Fi or LAN"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (localNetworkPermission.isGranted) {
+                    Text(
+                        text = "Allowed",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                } else {
+                    OutlinedButton(
+                        onClick = {
+                            if (localNetworkPermission.isPermanentlyDenied) {
+                                localNetworkPermission.openSettings()
+                            } else {
+                                localNetworkPermission.requestPermission()
+                            }
+                        },
+                    ) {
+                        Text(if (localNetworkPermission.isPermanentlyDenied) "Settings" else "Allow")
+                    }
+                }
             }
 
             HorizontalDivider()
