@@ -30,6 +30,7 @@ internal fun BookGridCard(
             title = book.title,
             formatBadge = book.primaryFormat,
             isDownloaded = book.isDownloaded,
+            isRead = book.isRead,
             modifier = Modifier.fillMaxWidth(),
         )
         Spacer(Modifier.height(6.dp))
@@ -49,7 +50,7 @@ internal fun BookGridCard(
             )
         }
         val progress = book.progress
-        if (progress != null && progress > 0f) {
+        if (!book.isRead && progress != null && progress > 0f) {
             Spacer(Modifier.height(4.dp))
             LinearProgressIndicator(
                 progress = { progress.coerceIn(0f, 1f) },

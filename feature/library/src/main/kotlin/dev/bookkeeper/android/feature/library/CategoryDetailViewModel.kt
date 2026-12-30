@@ -102,6 +102,7 @@ class CategoryDetailViewModel @Inject constructor(
                 isDownloaded = entity.id in local.downloadedIds,
                 progress = prog?.progress,
                 currentPage = prog?.page,
+                isRead = prog?.status.equals("finished", ignoreCase = true),
             )
         }
         CategoryDetailUiState(

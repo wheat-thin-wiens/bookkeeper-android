@@ -16,3 +16,4 @@
 *.keystore
 *.jks
 migrate-api.sh
+apk-install.sh

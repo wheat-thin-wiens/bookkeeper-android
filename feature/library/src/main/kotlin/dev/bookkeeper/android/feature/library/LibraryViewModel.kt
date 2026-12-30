@@ -40,6 +40,7 @@ data class LibraryBookItem(
     val isDownloaded: Boolean,
     val progress: Float?,
     val currentPage: Int?,
+    val isRead: Boolean = false,
 )
 
 data class LibraryUiState(
@@ -126,6 +127,7 @@ class LibraryViewModel @Inject constructor(
                 isDownloaded = entity.id in local.downloadedIds,
                 progress = prog?.progress,
                 currentPage = prog?.page,
+                isRead = prog?.status.equals("finished", ignoreCase = true),
             )
         }
 
@@ -133,7 +135,7 @@ class LibraryViewModel @Inject constructor(
             val matchesFilter = when (filters.filter) {
                 LibraryFilter.ALL -> true
                 LibraryFilter.DOWNLOADED -> item.isDownloaded
-                LibraryFilter.READING -> (item.progress ?: 0f) > 0f && (item.progress ?: 0f) < 1f
+                LibraryFilter.READING -> !item.isRead && (item.progress ?: 0f) > 0f && (item.progress ?: 0f) < 1f
                 LibraryFilter.READING_LIST -> item.id in readingListRank
             }
             val matchesSearch = when {
@@ -196,10 +198,15 @@ class LibraryViewModel @Inject constructor(
                 bookDao.upsertAll(allBooks)
             }
 
-            val progressResult = safeApiCall { api.listReadingProgress(limit = 100, offset = 0) }
-            if (progressResult is ApiResult.Success) {
-                val pendingIds = progressDao.getPendingSync().map { it.bookId }.toSet()
-                val entities = progressResult.data.items
+            val pendingIds = progressDao.getPendingSync().map { it.bookId }.toSet()
+            var progressOffset = 0
+            while (true) {
+                val progressResult = safeApiCall {
+                    api.listReadingProgress(limit = pageSize, offset = progressOffset)
+                }
+                if (progressResult !is ApiResult.Success) break
+                val pageItems = progressResult.data.items
+                val entities = pageItems
                     .filter { it.bookId.toString() !in pendingIds }
                     .map { item ->
                         ReadingProgressEntity(
@@ -212,7 +219,11 @@ class LibraryViewModel @Inject constructor(
                             pendingSync = false,
                         )
                     }
-                progressDao.upsertAll(entities)
+                if (entities.isNotEmpty()) {
+                    progressDao.upsertAll(entities)
+                }
+                if (pageItems.size < pageSize) break
+                progressOffset += pageItems.size
             }
 
             val readingListResult = safeApiCall { api.listReadingList() }
