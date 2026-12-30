@@ -8,14 +8,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "21"
+
       - uses: android-actions/setup-android@v3
         with:
           packages: platform-tools
           log-accepted-android-sdk-licenses: false
+
       - name: Build debug APK
         run: |
           chmod +x gradlew
@@ -25,3 +28,14 @@ jobs:
           name: app-debug
           path: app/build/outputs/apk/debug/*.apk
 
+      - name: Publish APK to Gita
+        env:
+          USER: ${{ secrets.REGISTRY_USER }}
+          TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          APK=$(ls app/build/outputs/apk/debug/*.apk | head -1)
+          OWNER="${GITHUB_REPOSITORY%%/*}"
+          NAME="${GITHUB_REPOSITORY#*/}"
+          VER="${GITHUB_SHA::8}"
+          curl -f -u "$USER:$TOKEN" --upload-file "$APK" \
+            "http://10.208.1.11:3000/api/packages/${OWNER}/generic/${NAME}/${VER}/$(basename "$APK")"
