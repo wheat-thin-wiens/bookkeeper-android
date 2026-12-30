@@ -1,5 +1,6 @@
 package dev.bookkeeper.android.feature.book
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.draw.clip
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
@@ -77,6 +79,7 @@ fun BookDetailScreen(
     var showNewCategoryDialog by remember { mutableStateOf(false) }
     var showClearHighlightsDialog by remember { mutableStateOf(false) }
     var showDeleteBookDialog by remember { mutableStateOf(false) }
+    var showCoverPreview by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
 
     LaunchedEffect(state.isDeleted) {
@@ -187,12 +190,25 @@ fun BookDetailScreen(
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                 verticalAlignment = Alignment.Top,
             ) {
+                val hasCoverImage = !state.coverUrl.isNullOrBlank()
                 BookCover(
                     coverUrl = state.coverUrl,
                     title = book.title,
                     formatBadge = book.primaryFileFormat,
                     isDownloaded = state.downloadedFile != null,
-                    modifier = Modifier.width(124.dp),
+                    modifier = Modifier
+                        .width(124.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .then(
+                            if (hasCoverImage) {
+                                Modifier.clickable(
+                                    onClickLabel = "Preview cover",
+                                    onClick = { showCoverPreview = true },
+                                )
+                            } else {
+                                Modifier
+                            }
+                        ),
                 )
                 Column(
                     modifier = Modifier.weight(1f),
@@ -468,6 +484,15 @@ fun BookDetailScreen(
                 showDeleteBookDialog = false
             },
             onDismiss = { showDeleteBookDialog = false },
+        )
+    }
+
+    val previewCoverUrl = state.coverUrl
+    if (showCoverPreview && !previewCoverUrl.isNullOrBlank()) {
+        FullScreenCoverPreviewDialog(
+            coverUrl = previewCoverUrl,
+            bookTitle = state.book?.title.orEmpty(),
+            onDismiss = { showCoverPreview = false },
         )
     }
 }
