@@ -17,12 +17,10 @@ import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Clear
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
@@ -48,7 +46,6 @@ import dev.bookkeeper.android.core.ui.components.ErrorBanner
 @Composable
 fun LibraryScreen(
     onBookClick: (String) -> Unit,
-    onUploadClick: () -> Unit,
     modifier: Modifier = Modifier,
     viewModel: LibraryViewModel = hiltViewModel(),
 ) {
@@ -98,11 +95,6 @@ fun LibraryScreen(
                     }
                 },
             )
-        },
-        floatingActionButton = {
-            FloatingActionButton(onClick = onUploadClick) {
-                Icon(Icons.Outlined.UploadFile, contentDescription = "Upload book")
-            }
         },
     ) { padding ->
         Column(

@@ -1,208 +1,215 @@
 package dev.bookkeeper.android.feature.ingest
 
-import android.content.Context
 import android.net.Uri
-import android.provider.OpenableColumns
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
-import dagger.hilt.android.qualifiers.ApplicationContext
-import dev.bookkeeper.android.core.database.dao.BookDao
-import dev.bookkeeper.android.core.database.entity.BookEntity
-import dev.bookkeeper.android.core.network.ApiResult
-import dev.bookkeeper.android.core.network.generated.apis.DefaultApi
-import dev.bookkeeper.android.core.network.generated.models.Book
+import dev.bookkeeper.android.core.network.AssetUrlProvider
+import dev.bookkeeper.android.core.network.generated.models.DuplicateMatch
+import dev.bookkeeper.android.core.network.generated.models.ExtractedMetadataSummary
 import dev.bookkeeper.android.core.network.generated.models.IngestResult
-import dev.bookkeeper.android.core.network.safeApiCall
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import okhttp3.MediaType.Companion.toMediaTypeOrNull
-import okhttp3.MultipartBody
-import okhttp3.RequestBody.Companion.asRequestBody
-import java.io.File
-import java.util.UUID
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
 import javax.inject.Inject
 
+data class DuplicateMatchUi(
+    val bookId: String,
+    val title: String,
+    val subtitle: String?,
+    val authorsText: String,
+    val coverUrl: String?,
+    val matchReasonLabel: String,
+    val metaDetails: String,
+    val suggestionAttribution: String?,
+)
+
+data class DuplicateConflictUi(
+    val errorMessage: String,
+    val extractedSummary: String?,
+    val matches: List<DuplicateMatchUi>,
+)
+
+data class UploadQueueItemUi(
+    val id: String,
+    val displayTitle: String,
+    val subtitle: String,
+    val status: UploadStatus,
+    val isExactDuplicate: Boolean,
+    val bookId: String?,
+    val highlightsChoice: UploadHighlightsChoice?,
+    val conflict: DuplicateConflictUi?,
+    val error: String?,
+    val canRetry: Boolean,
+)
+
+data class ActiveHighlightPromptUi(
+    val itemId: String,
+    val bookTitle: String,
+    val highlightCount: Int,
+)
+
 data class IngestUiState(
-    val isUploading: Boolean = false,
-    val lastResult: IngestResult? = null,
-    val pendingHighlightImportBookId: UUID? = null,
-    val embeddedHighlightCount: Int = 0,
-    val statusMessage: String? = null,
-    val error: String? = null,
+    val items: List<UploadQueueItemUi> = emptyList(),
+    val activeUploadCount: Int = 0,
+    val conflictCount: Int = 0,
+    val attentionCount: Int = 0,
+    val hasFinished: Boolean = false,
+    val activeHighlightPrompt: ActiveHighlightPromptUi? = null,
+    val isApplyingHighlightChoice: Boolean = false,
+    val highlightChoiceError: String? = null,
 )
 
 @HiltViewModel
 class IngestViewModel @Inject constructor(
-    @ApplicationContext private val context: Context,
-    private val api: DefaultApi,
-    private val bookDao: BookDao,
+    private val queueManager: UploadQueueManager,
+    private val assetUrlProvider: AssetUrlProvider,
 ) : ViewModel() {
 
-    private val _uiState = MutableStateFlow(IngestUiState())
-    val uiState: StateFlow<IngestUiState> = _uiState.asStateFlow()
-
-    fun uploadDocument(uri: Uri) {
-        viewModelScope.launch {
-            _uiState.update { it.copy(isUploading = true, error = null, statusMessage = null) }
-            val tempFile = withContext(Dispatchers.IO) { copyUriToTempFile(uri) }
-            if (tempFile == null) {
-                _uiState.update { it.copy(isUploading = false, error = "Unable to read selected file") }
-                return@launch
-            }
-
-            try {
-                val mimeType = context.contentResolver.getType(uri) ?: "application/octet-stream"
-                val part = MultipartBody.Part.createFormData(
-                    name = "file",
-                    filename = tempFile.name,
-                    body = tempFile.asRequestBody(mimeType.toMediaTypeOrNull()),
-                )
-                when (val result = safeApiCall { api.uploadBook(file = part) }) {
-                    is ApiResult.Failure -> {
-                        _uiState.update { it.copy(isUploading = false, error = result.message) }
-                    }
-                    is ApiResult.Success -> {
-                        val ingest = result.data
-                        bookDao.upsert(ingest.book.toEntity())
-                        val status = if (ingest.duplicate) {
-                            "Already in library: ${ingest.book.title}"
-                        } else {
-                            "Uploaded: ${ingest.book.title}"
-                        }
-                        _uiState.update {
-                            it.copy(
-                                isUploading = false,
-                                lastResult = ingest,
-                                pendingHighlightImportBookId = if (ingest.embeddedHighlightCount > 0) ingest.book.id else null,
-                                embeddedHighlightCount = ingest.embeddedHighlightCount,
-                                statusMessage = status,
-                            )
-                        }
-                    }
-                }
-            } finally {
-                tempFile.delete()
-            }
+    val uiState: StateFlow<IngestUiState> = combine(
+        queueManager.state,
+        assetUrlProvider.serverBaseUrl,
+    ) { queueState, baseUrl ->
+        val uiItems = queueState.items.map { item ->
+            item.toUi(baseUrl)
         }
-    }
-
-    fun importEmbeddedHighlights() {
-        val bookId = _uiState.value.pendingHighlightImportBookId ?: return
-        viewModelScope.launch {
-            _uiState.update { it.copy(isUploading = true, error = null) }
-            when (val result = safeApiCall { api.importPDFHighlights(bookId) }) {
-                is ApiResult.Failure -> {
-                    _uiState.update {
-                        it.copy(
-                            isUploading = false,
-                            pendingHighlightImportBookId = null,
-                            error = result.message,
-                        )
-                    }
-                }
-                is ApiResult.Success -> {
-                    _uiState.update {
-                        it.copy(
-                            isUploading = false,
-                            pendingHighlightImportBookId = null,
-                            embeddedHighlightCount = 0,
-                            statusMessage = "Imported ${result.data.imported} PDF highlights",
-                        )
-                    }
-                }
-            }
+        val activePrompt = queueState.highlightPrompts.firstOrNull()?.let { prompt ->
+            ActiveHighlightPromptUi(
+                itemId = prompt.itemId,
+                bookTitle = prompt.result.book.title,
+                highlightCount = prompt.result.embeddedHighlightCount,
+            )
         }
+        IngestUiState(
+            items = uiItems,
+            activeUploadCount = queueState.activeUploadCount,
+            conflictCount = queueState.conflictCount,
+            attentionCount = queueState.attentionCount,
+            hasFinished = queueState.hasFinished,
+            activeHighlightPrompt = activePrompt,
+            isApplyingHighlightChoice = queueState.isApplyingHighlightChoice,
+            highlightChoiceError = queueState.highlightChoiceError,
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), IngestUiState())
+
+    fun enqueueDocuments(uris: List<Uri>) {
+        queueManager.enqueueUris(uris)
     }
 
-    fun resetEmbeddedHighlights() {
-        val bookId = _uiState.value.pendingHighlightImportBookId ?: return
-        viewModelScope.launch {
-            _uiState.update { it.copy(isUploading = true, error = null) }
-            when (val result = safeApiCall { api.deleteAllAnnotations(bookId) }) {
-                is ApiResult.Failure -> {
-                    _uiState.update {
-                        it.copy(
-                            isUploading = false,
-                            pendingHighlightImportBookId = null,
-                            embeddedHighlightCount = 0,
-                            error = result.message,
-                        )
-                    }
-                }
-                is ApiResult.Success -> {
-                    _uiState.update {
-                        it.copy(
-                            isUploading = false,
-                            pendingHighlightImportBookId = null,
-                            embeddedHighlightCount = 0,
-                            statusMessage = "Stripped embedded PDF highlights",
-                        )
-                    }
-                }
+    fun retryItem(itemId: String) {
+        queueManager.retryItem(itemId)
+    }
+
+    fun forceUploadItem(itemId: String) {
+        queueManager.forceUploadItem(itemId)
+    }
+
+    fun skipConflict(itemId: String) {
+        queueManager.skipConflict(itemId)
+    }
+
+    fun skipAllConflicts() {
+        queueManager.skipAllConflicts()
+    }
+
+    fun forceUploadAllConflicts() {
+        queueManager.forceUploadAllConflicts()
+    }
+
+    fun clearFinished() {
+        queueManager.clearFinished()
+    }
+
+    fun resolveHighlightPrompt(choice: UploadHighlightsChoice) {
+        queueManager.resolveHighlightPrompt(choice)
+    }
+
+    fun resetQueue() {
+        queueManager.reset()
+    }
+
+    private fun UploadQueueItem.toUi(baseUrl: String): UploadQueueItemUi {
+        val ingestResult: IngestResult? = result
+        val displayTitle = ingestResult?.book?.title ?: file.displayName
+        val subtitle = when {
+            ingestResult != null -> {
+                val authors = ingestResult.book.authors
+                    .joinToString(", ") { it.name }
+                    .ifBlank { "Unknown author" }
+                "$authors • ${ingestResult.file.format.uppercase()} • ${formatBytes(ingestResult.file.sizeBytes)}"
             }
+            status == UploadStatus.CONFLICT -> "${formatBytes(file.sizeBytes)} • Not uploaded yet"
+            else -> formatBytes(file.sizeBytes)
         }
-    }
-
-    fun dismissHighlightPrompt() {
-        _uiState.update { it.copy(pendingHighlightImportBookId = null, embeddedHighlightCount = 0) }
-    }
-
-    fun clearMessage() {
-        _uiState.update { it.copy(statusMessage = null, error = null) }
-    }
-
-    private fun Book.toEntity(): BookEntity {
-        val primary = files.firstOrNull { it.format.equals("pdf", ignoreCase = true) }
-            ?: files.firstOrNull()
-        return BookEntity(
-            id = id.toString(),
-            title = title,
-            sortTitle = sortTitle,
+        val conflictUi = conflict?.let { c ->
+            DuplicateConflictUi(
+                errorMessage = c.error,
+                extractedSummary = formatExtractedSummary(c.extractedMetadata),
+                matches = c.matches.map { match -> match.toUi(baseUrl) },
+            )
+        }
+        return UploadQueueItemUi(
+            id = id,
+            displayTitle = displayTitle,
             subtitle = subtitle,
-            description = description,
-            publisher = publisher,
-            publishedDate = publishedDate,
-            language = language,
-            isbn10 = isbn10,
-            isbn13 = isbn13,
-            seriesId = series?.id?.toString(),
-            seriesName = series?.name,
-            seriesIndex = seriesIndex,
-            hasCover = hasCover,
-            authorsSummary = authors.joinToString(", ") { it.name },
-            authorSortName = authors.firstOrNull()?.sortName.orEmpty(),
-            tagsSummary = tags.joinToString(", "),
-            primaryFileId = primary?.id?.toString(),
-            primaryFileSha256 = primary?.sha256,
-            primaryFileFormat = primary?.format,
-            primaryFileSizeBytes = primary?.sizeBytes,
-            primaryFilePageCount = primary?.pageCount,
-            primaryFileName = primary?.originalFilename,
-            createdAt = createdAt,
-            updatedAt = updatedAt,
+            status = status,
+            isExactDuplicate = ingestResult?.duplicate == true,
+            bookId = ingestResult?.book?.id?.toString(),
+            highlightsChoice = highlightsChoice,
+            conflict = conflictUi,
+            error = error,
+            canRetry = status == UploadStatus.ERROR && file.cachedFile != null,
         )
     }
 
-    private fun copyUriToTempFile(uri: Uri): File? {
-        val displayName = queryDisplayName(uri) ?: "upload.pdf"
-        val outFile = File(context.cacheDir, displayName)
-        return runCatching {
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                outFile.outputStream().use { output -> input.copyTo(output) }
-            } ?: return null
-            outFile
-        }.getOrNull()
+    private fun DuplicateMatch.toUi(baseUrl: String): DuplicateMatchUi {
+        val authorsText = book.authors.joinToString(", ") { it.name }.ifBlank { "Unknown author" }
+        val metaParts = buildList {
+            book.files.forEach { f ->
+                add("${f.format.uppercase()} • ${formatBytes(f.sizeBytes)}")
+            }
+            book.publishedDate?.takeIf { it.isNotBlank() }?.let { add(it) }
+            book.isbn13?.takeIf { it.isNotBlank() }?.let { add("ISBN-13: $it") }
+                ?: book.isbn10?.takeIf { it.isNotBlank() }?.let { add("ISBN-10: $it") }
+        }
+        val suggestionAttribution = matchedSuggestion?.let { suggestion ->
+            val provider = formatMetadataProvider(suggestion.provider)
+            val byPart = if (suggestion.authors.isNotEmpty()) {
+                " by ${suggestion.authors.joinToString(", ")}"
+            } else {
+                ""
+            }
+            "Matched via $provider: \"${suggestion.title}\"$byPart"
+        }
+        val coverUrl = if (book.hasCover) {
+            assetUrlProvider.coverUrlForBase(
+                baseUrl = baseUrl,
+                bookId = book.id.toString(),
+                cacheBust = book.updatedAt.ifBlank { null },
+            )
+        } else {
+            null
+        }
+        return DuplicateMatchUi(
+            bookId = book.id.toString(),
+            title = book.title,
+            subtitle = book.subtitle?.takeIf { it.isNotBlank() },
+            authorsText = authorsText,
+            coverUrl = coverUrl,
+            matchReasonLabel = formatDuplicateMatchReason(matchReason),
+            metaDetails = metaParts.joinToString(" • "),
+            suggestionAttribution = suggestionAttribution,
+        )
     }
 
-    private fun queryDisplayName(uri: Uri): String? =
-        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-            ?.use { cursor ->
-                if (cursor.moveToFirst()) cursor.getString(0) else null
-            }
+    private fun formatExtractedSummary(extracted: ExtractedMetadataSummary): String? {
+        val parts = buildList {
+            extracted.title.trim().takeIf { it.isNotEmpty() }?.let { add("\"$it\"") }
+            if (extracted.authors.isNotEmpty()) add(extracted.authors.joinToString(", "))
+            extracted.isbn13?.takeIf { it.isNotBlank() }?.let { add("ISBN-13: $it") }
+                ?: extracted.isbn10?.takeIf { it.isNotBlank() }?.let { add("ISBN-10: $it") }
+        }
+        return parts.takeIf { it.isNotEmpty() }?.joinToString(" • ")
+    }
 }

@@ -1,7 +1,5 @@
 package dev.bookkeeper.android
 
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.tween
@@ -11,8 +9,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoStories
 import androidx.compose.material.icons.outlined.Category
+import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
@@ -43,7 +45,7 @@ import dev.bookkeeper.android.feature.auth.LoginScreen
 import dev.bookkeeper.android.feature.auth.SettingsScreen
 import dev.bookkeeper.android.feature.auth.rememberLocalNetworkPermissionState
 import dev.bookkeeper.android.feature.book.BookDetailScreen
-import dev.bookkeeper.android.feature.ingest.ImportPdfHighlightsDialog
+import dev.bookkeeper.android.feature.ingest.IngestScreen
 import dev.bookkeeper.android.feature.ingest.IngestViewModel
 import dev.bookkeeper.android.feature.library.CategoriesScreen
 import dev.bookkeeper.android.feature.library.CategoryDetailScreen
@@ -61,6 +63,9 @@ data object CategoriesRoute
 data class CategoryDetailRoute(val categoryId: String)
 
 @Serializable
+data object UploadRoute
+
+@Serializable
 data object SettingsRoute
 
 @Serializable
@@ -74,6 +79,7 @@ private const val TRANSITION_DURATION_MS = 300
 private fun NavDestination?.isTopLevelRoute(): Boolean =
     this?.hasRoute<LibraryRoute>() == true ||
         this?.hasRoute<CategoriesRoute>() == true ||
+        this?.hasRoute<UploadRoute>() == true ||
         this?.hasRoute<SettingsRoute>() == true
 
 @Composable
@@ -82,6 +88,12 @@ fun BookkeeperAppShell(
     ingestViewModel: IngestViewModel = hiltViewModel(),
 ) {
     val isAuthenticated by authViewModel.isAuthenticated.collectAsStateWithLifecycle()
+
+    LaunchedEffect(isAuthenticated) {
+        if (isAuthenticated == false) {
+            ingestViewModel.resetQueue()
+        }
+    }
 
     when (isAuthenticated) {
         null -> LoadingState()
@@ -109,14 +121,6 @@ private fun AuthenticatedApp(
     var autoPromptedLocalNetwork by remember(serverUrl) { mutableStateOf(false) }
     val localNetworkPermission = rememberLocalNetworkPermissionState()
 
-    val documentPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri != null) {
-            ingestViewModel.uploadDocument(uri)
-        }
-    }
-
     LaunchedEffect(isLocalServer, localNetworkPermission.isGranted, localNetworkPermission.hasRequested) {
         if (!isLocalServer || localNetworkPermission.isGranted) return@LaunchedEffect
         if (!autoPromptedLocalNetwork) {
@@ -137,12 +141,6 @@ private fun AuthenticatedApp(
                 }
             }
         }
-    }
-
-    LaunchedEffect(ingestState.statusMessage, ingestState.error) {
-        val message = ingestState.error ?: ingestState.statusMessage ?: return@LaunchedEffect
-        snackbarHostState.showSnackbar(message)
-        ingestViewModel.clearMessage()
     }
 
     val showBottomBar = destination.isTopLevelRoute()
@@ -173,6 +171,42 @@ private fun AuthenticatedApp(
                         },
                         icon = { Icon(Icons.Outlined.Category, contentDescription = "Categories") },
                         label = { Text("Categories") },
+                    )
+                    NavigationBarItem(
+                        selected = destination?.hasRoute<UploadRoute>() == true,
+                        onClick = {
+                            navController.navigate(UploadRoute) {
+                                popUpTo(LibraryRoute)
+                                launchSingleTop = true
+                            }
+                        },
+                        icon = {
+                            BadgedBox(
+                                badge = {
+                                    when {
+                                        ingestState.activeUploadCount > 0 -> {
+                                            Badge(
+                                                containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            ) {
+                                                Text(ingestState.activeUploadCount.toString())
+                                            }
+                                        }
+                                        ingestState.attentionCount > 0 -> {
+                                            Badge(
+                                                containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                                                contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                                            ) {
+                                                Text(ingestState.attentionCount.toString())
+                                            }
+                                        }
+                                    }
+                                },
+                            ) {
+                                Icon(Icons.Outlined.CloudUpload, contentDescription = "Upload")
+                            }
+                        },
+                        label = { Text("Upload") },
                     )
                     NavigationBarItem(
                         selected = destination?.hasRoute<SettingsRoute>() == true,
@@ -217,9 +251,6 @@ private fun AuthenticatedApp(
             composable<LibraryRoute> {
                 LibraryScreen(
                     onBookClick = { bookId -> navController.navigate(BookDetailRoute(bookId)) },
-                    onUploadClick = {
-                        documentPicker.launch(arrayOf("application/pdf", "application/epub+zip"))
-                    },
                 )
             }
             composable<CategoriesRoute> {
@@ -233,6 +264,12 @@ private fun AuthenticatedApp(
                 CategoryDetailScreen(
                     onBack = { navController.popBackStack() },
                     onBookClick = { bookId -> navController.navigate(BookDetailRoute(bookId)) },
+                )
+            }
+            composable<UploadRoute> {
+                IngestScreen(
+                    viewModel = ingestViewModel,
+                    onViewBook = { bookId -> navController.navigate(BookDetailRoute(bookId)) },
                 )
             }
             composable<SettingsRoute> {
@@ -250,14 +287,5 @@ private fun AuthenticatedApp(
                 )
             }
         }
-    }
-
-    if (ingestState.pendingHighlightImportBookId != null && ingestState.embeddedHighlightCount > 0) {
-        ImportPdfHighlightsDialog(
-            highlightCount = ingestState.embeddedHighlightCount,
-            onConfirm = ingestViewModel::importEmbeddedHighlights,
-            onReset = ingestViewModel::resetEmbeddedHighlights,
-            onDismiss = ingestViewModel::dismissHighlightPrompt,
-        )
     }
 }
