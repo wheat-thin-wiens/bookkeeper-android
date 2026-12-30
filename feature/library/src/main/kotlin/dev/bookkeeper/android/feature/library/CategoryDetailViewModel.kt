@@ -88,7 +88,15 @@ class CategoryDetailViewModel @Inject constructor(
                 id = entity.id,
                 title = entity.title,
                 authors = entity.authorsSummary,
-                coverUrl = if (entity.hasCover) assetUrlProvider.coverUrlForBase(local.baseUrl, entity.id) else null,
+                coverUrl = if (entity.hasCover) {
+                    assetUrlProvider.coverUrlForBase(
+                        baseUrl = local.baseUrl,
+                        bookId = entity.id,
+                        cacheBust = entity.updatedAt.ifBlank { null },
+                    )
+                } else {
+                    null
+                },
                 primaryFormat = entity.primaryFileFormat,
                 pageCount = entity.primaryFilePageCount,
                 isDownloaded = entity.id in local.downloadedIds,

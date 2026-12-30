@@ -1,5 +1,6 @@
 package dev.bookkeeper.android.feature.book
 
+import android.graphics.Bitmap
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -10,32 +11,71 @@ import dev.bookkeeper.android.core.database.dao.BookDao
 import dev.bookkeeper.android.core.database.dao.BookmarkDao
 import dev.bookkeeper.android.core.database.dao.DownloadedFileDao
 import dev.bookkeeper.android.core.database.dao.ReadingProgressDao
+import dev.bookkeeper.android.core.database.entity.AnnotationEntity
 import dev.bookkeeper.android.core.database.entity.BookEntity
 import dev.bookkeeper.android.core.database.entity.DownloadedFileEntity
+import dev.bookkeeper.android.core.database.entity.NormalizedRect
 import dev.bookkeeper.android.core.database.entity.ReadingProgressEntity
 import dev.bookkeeper.android.core.network.ApiResult
 import dev.bookkeeper.android.core.network.AssetUrlProvider
+import dev.bookkeeper.android.core.network.BookCoverClient
 import dev.bookkeeper.android.core.network.generated.apis.DefaultApi
+import dev.bookkeeper.android.core.network.generated.models.Annotation
 import dev.bookkeeper.android.core.network.generated.models.Book
 import dev.bookkeeper.android.core.network.generated.models.CreateShelfInput
 import dev.bookkeeper.android.core.network.generated.models.MetadataSuggestion
 import dev.bookkeeper.android.core.network.generated.models.Shelf
 import dev.bookkeeper.android.core.network.generated.models.UpdateBookInput
+import dev.bookkeeper.android.core.network.generated.models.UpsertReadingProgressInput
 import dev.bookkeeper.android.core.network.safeApiCall
 import dev.bookkeeper.android.core.storage.BookFileStore
 import dev.bookkeeper.android.core.storage.ServerConfigStore
 import dev.bookkeeper.android.core.sync.BookDownloadWorker
 import dev.bookkeeper.android.core.sync.SyncScheduler
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
+import java.time.Instant
 import java.util.UUID
 import javax.inject.Inject
+
+data class CoverPickerUiState(
+    val isLoadingDocument: Boolean = true,
+    val isRenderingPage: Boolean = false,
+    val isSaving: Boolean = false,
+    val currentPage: Int = 1,
+    val pageCount: Int = 0,
+    val previewBitmap: Bitmap? = null,
+    val error: String? = null,
+)
+
+data class MetadataEditForm(
+    val title: String,
+    val subtitle: String,
+    val sortTitle: String,
+    val authorsCsv: String,
+    val publisher: String,
+    val publishedDate: String,
+    val language: String,
+    val isbn13: String,
+    val isbn10: String,
+    val tagsCsv: String,
+    val description: String,
+    val coverUrlToApply: String? = null,
+)
 
 data class BookDetailUiState(
     val book: BookEntity? = null,
@@ -44,22 +84,42 @@ data class BookDetailUiState(
     val downloadProgress: Int? = null,
     val isDownloading: Boolean = false,
     val progress: ReadingProgressEntity? = null,
+    val highlightCount: Int = 0,
     val allCategories: List<Shelf> = emptyList(),
     val bookCategoryIds: Set<String> = emptySet(),
     val isInReadingList: Boolean = false,
     val isAdmin: Boolean = false,
     val isDeleted: Boolean = false,
+    val isUpdatingStatus: Boolean = false,
+    val isClearingHighlights: Boolean = false,
+    val isDeletingBook: Boolean = false,
+    val isSavingMetadata: Boolean = false,
     val metadataSuggestions: List<MetadataSuggestion> = emptyList(),
+    val metadataWarnings: List<String> = emptyList(),
     val isLoadingSuggestions: Boolean = false,
+    val suggestionsError: String? = null,
+    val applyingSuggestionKey: String? = null,
+    val coverPicker: CoverPickerUiState? = null,
     val isLoading: Boolean = false,
     val statusMessage: String? = null,
     val error: String? = null,
-)
+) {
+    val hasPdfFile: Boolean
+        get() = book?.primaryFileFormat.equals("pdf", ignoreCase = true) && book?.primaryFileId != null
+
+    val isRead: Boolean
+        get() = progress?.status.equals("finished", ignoreCase = true)
+
+    val isUnread: Boolean
+        get() = progress == null || progress.status.equals("unread", ignoreCase = true)
+}
 
 @HiltViewModel
 class BookDetailViewModel @Inject constructor(
     savedStateHandle: SavedStateHandle,
     private val api: DefaultApi,
+    private val bookCoverClient: BookCoverClient,
+    private val coverPageSessionFactory: PdfCoverPageSessionFactory,
     private val bookDao: BookDao,
     private val downloadedFileDao: DownloadedFileDao,
     private val progressDao: ReadingProgressDao,
@@ -73,24 +133,52 @@ class BookDetailViewModel @Inject constructor(
 
     val bookId: String = checkNotNull(savedStateHandle["bookId"])
 
+    private val json = Json { ignoreUnknownKeys = true }
+
     private val _allCategories = MutableStateFlow<List<Shelf>>(emptyList())
     private val _bookCategoryIds = MutableStateFlow<Set<String>>(emptySet())
     private val _isInReadingList = MutableStateFlow(false)
     private val _isDeleted = MutableStateFlow(false)
-    private val _metadataSuggestions = MutableStateFlow<List<MetadataSuggestion>>(emptyList())
-    private val _isLoadingSuggestions = MutableStateFlow(false)
+
+    private val _suggestionsState = MutableStateFlow(SuggestionsState())
+    private val _actionFlags = MutableStateFlow(ActionFlags())
+    private val _coverPicker = MutableStateFlow<CoverPickerUiState?>(null)
     private val _isLoading = MutableStateFlow(false)
     private val _statusMessage = MutableStateFlow<String?>(null)
     private val _error = MutableStateFlow<String?>(null)
 
-    private val localFlow = combine(
+    private var coverDocument: CoverPageDocument? = null
+    private var coverLoadJob: Job? = null
+    private var coverRenderJob: Job? = null
+
+    private val localBookFlow = combine(
         bookDao.observeById(bookId),
         downloadedFileDao.observeByBookId(bookId),
         progressDao.observeByBookId(bookId),
+        annotationDao.observeByBookId(bookId),
         syncScheduler.observeBookDownload(bookId),
+    ) { book, downloaded, progress, annotations, workInfo ->
+        LocalBookSnapshot(
+            book = book,
+            downloaded = downloaded,
+            progress = progress,
+            highlightCount = annotations.size,
+            workInfo = workInfo,
+        )
+    }
+
+    private val localFlow = combine(
+        localBookFlow,
         assetUrlProvider.serverBaseUrl,
-    ) { book, downloaded, progress, workInfo, baseUrl ->
-        LocalBookState(book, downloaded, progress, workInfo, baseUrl)
+    ) { snapshot, baseUrl ->
+        LocalBookState(
+            book = snapshot.book,
+            downloaded = snapshot.downloaded,
+            progress = snapshot.progress,
+            highlightCount = snapshot.highlightCount,
+            workInfo = snapshot.workInfo,
+            baseUrl = baseUrl,
+        )
     }
 
     private val categoryAndListFlow = combine(
@@ -110,13 +198,20 @@ class BookDetailViewModel @Inject constructor(
     }
 
     private val statusFlow = combine(
-        _metadataSuggestions,
-        _isLoadingSuggestions,
+        _suggestionsState,
+        _actionFlags,
+        _coverPicker,
         _isLoading,
-        _statusMessage,
-        _error,
-    ) { suggestions, loadingSuggestions, loading, status, error ->
-        StatusBookState(suggestions, loadingSuggestions, loading, status, error)
+        combine(_statusMessage, _error) { status, error -> status to error },
+    ) { suggestions, flags, coverPicker, loading, (status, error) ->
+        StatusBookState(
+            suggestions = suggestions,
+            flags = flags,
+            coverPicker = coverPicker,
+            isLoading = loading,
+            statusMessage = status,
+            error = error,
+        )
     }
 
     val uiState: StateFlow<BookDetailUiState> = combine(
@@ -127,14 +222,18 @@ class BookDetailViewModel @Inject constructor(
         val downloading = local.workInfo?.state == WorkInfo.State.RUNNING ||
             local.workInfo?.state == WorkInfo.State.ENQUEUED
         val pct = if (downloading) {
-            local.workInfo?.progress?.getInt(BookDownloadWorker.KEY_PROGRESS, 0)
+            local.workInfo.progress.getInt(BookDownloadWorker.KEY_PROGRESS, 0)
         } else {
             null
         }
         BookDetailUiState(
             book = local.book,
             coverUrl = if (local.book?.hasCover == true) {
-                assetUrlProvider.coverUrlForBase(local.baseUrl, bookId)
+                assetUrlProvider.coverUrlForBase(
+                    baseUrl = local.baseUrl,
+                    bookId = bookId,
+                    cacheBust = local.book.updatedAt.ifBlank { null },
+                )
             } else {
                 null
             },
@@ -142,13 +241,22 @@ class BookDetailViewModel @Inject constructor(
             downloadProgress = pct,
             isDownloading = downloading,
             progress = local.progress,
+            highlightCount = local.highlightCount,
             allCategories = catSession.allCategories,
             bookCategoryIds = catSession.bookCategoryIds,
             isInReadingList = catSession.isInReadingList,
             isAdmin = catSession.isAdmin,
             isDeleted = catSession.isDeleted,
-            metadataSuggestions = status.suggestions,
-            isLoadingSuggestions = status.isLoadingSuggestions,
+            isUpdatingStatus = status.flags.isUpdatingStatus,
+            isClearingHighlights = status.flags.isClearingHighlights,
+            isDeletingBook = status.flags.isDeletingBook,
+            isSavingMetadata = status.flags.isSavingMetadata,
+            metadataSuggestions = status.suggestions.items,
+            metadataWarnings = status.suggestions.warnings,
+            isLoadingSuggestions = status.suggestions.isLoading,
+            suggestionsError = status.suggestions.error,
+            applyingSuggestionKey = status.suggestions.applyingKey,
+            coverPicker = status.coverPicker,
             isLoading = status.isLoading,
             statusMessage = status.statusMessage,
             error = status.error,
@@ -189,6 +297,11 @@ class BookDetailViewModel @Inject constructor(
                 }
             }
 
+            val annResult = safeApiCall { api.listAnnotations(uuid) }
+            if (annResult is ApiResult.Success) {
+                syncAnnotationsToLocal(annResult.data.items)
+            }
+
             val categoriesResult = safeApiCall { api.listShelves() }
             if (categoriesResult is ApiResult.Success) {
                 _allCategories.value = categoriesResult.data.items
@@ -204,6 +317,126 @@ class BookDetailViewModel @Inject constructor(
             }
 
             _isLoading.value = false
+        }
+    }
+
+    fun markAsRead() {
+        val current = uiState.value
+        if (current.isRead || current.isUpdatingStatus) return
+
+        viewModelScope.launch {
+            _actionFlags.update { it.copy(isUpdatingStatus = true) }
+            _error.value = null
+            val previous = progressDao.getByBookId(bookId)
+            val now = Instant.now().toString()
+            progressDao.upsert(
+                ReadingProgressEntity(
+                    bookId = bookId,
+                    location = previous?.location.orEmpty(),
+                    page = previous?.page,
+                    progress = 1f,
+                    status = UpsertReadingProgressInput.Status.FINISHED.value,
+                    updatedAt = now,
+                    pendingSync = true,
+                )
+            )
+
+            val input = UpsertReadingProgressInput(
+                status = UpsertReadingProgressInput.Status.FINISHED,
+                progress = 1f,
+            )
+            when (val result = safeApiCall { api.upsertReadingProgress(UUID.fromString(bookId), input) }) {
+                is ApiResult.Success -> {
+                    val saved = result.data
+                    progressDao.upsert(
+                        ReadingProgressEntity(
+                            bookId = bookId,
+                            location = saved.location,
+                            page = saved.page,
+                            progress = saved.progress,
+                            status = saved.status.value,
+                            updatedAt = saved.updatedAt,
+                            pendingSync = false,
+                        )
+                    )
+                    _statusMessage.value = "Marked as read"
+                }
+                is ApiResult.Failure -> {
+                    if (result.httpCode == null || result.httpCode in 500..599) {
+                        syncScheduler.enqueueReadingSync()
+                        _statusMessage.value = "Marked as read (will sync when online)"
+                    } else {
+                        restoreProgress(previous)
+                        _error.value = result.message
+                    }
+                }
+            }
+            _actionFlags.update { it.copy(isUpdatingStatus = false) }
+        }
+    }
+
+    fun markAsUnread() {
+        val current = uiState.value
+        if (current.isUnread || current.isUpdatingStatus) return
+
+        viewModelScope.launch {
+            _actionFlags.update { it.copy(isUpdatingStatus = true) }
+            _error.value = null
+            val previous = progressDao.getByBookId(bookId)
+            val now = Instant.now().toString()
+            progressDao.upsert(
+                ReadingProgressEntity(
+                    bookId = bookId,
+                    location = "",
+                    page = null,
+                    progress = 0f,
+                    status = UpsertReadingProgressInput.Status.UNREAD.value,
+                    updatedAt = now,
+                    pendingSync = true,
+                )
+            )
+
+            val input = UpsertReadingProgressInput(
+                location = "",
+                page = null,
+                progress = 0f,
+                status = UpsertReadingProgressInput.Status.UNREAD,
+            )
+            when (val result = safeApiCall { api.upsertReadingProgress(UUID.fromString(bookId), input) }) {
+                is ApiResult.Success -> {
+                    val saved = result.data
+                    progressDao.upsert(
+                        ReadingProgressEntity(
+                            bookId = bookId,
+                            location = saved.location,
+                            page = saved.page,
+                            progress = saved.progress,
+                            status = saved.status.value,
+                            updatedAt = saved.updatedAt,
+                            pendingSync = false,
+                        )
+                    )
+                    _statusMessage.value = "Marked as unread"
+                }
+                is ApiResult.Failure -> {
+                    if (result.httpCode == null || result.httpCode in 500..599) {
+                        syncScheduler.enqueueReadingSync()
+                        _statusMessage.value = "Marked as unread (will sync when online)"
+                    } else {
+                        restoreProgress(previous)
+                        _error.value = result.message
+                    }
+                }
+            }
+            _actionFlags.update { it.copy(isUpdatingStatus = false) }
+        }
+    }
+
+    private suspend fun restoreProgress(previous: ReadingProgressEntity?) {
+        if (previous == null) {
+            progressDao.deleteByBookId(bookId)
+        } else {
+            progressDao.upsert(previous)
         }
     }
 
@@ -312,52 +545,323 @@ class BookDetailViewModel @Inject constructor(
     }
 
     fun updateMetadata(
-        title: String,
-        authorsCsv: String,
-        tagsCsv: String,
-        description: String,
+        form: MetadataEditForm,
+        onSuccess: () -> Unit = {},
     ) {
+        val trimmedTitle = form.title.trim()
+        if (trimmedTitle.isEmpty()) {
+            _error.value = "Title is required."
+            return
+        }
+
         viewModelScope.launch {
-            _isLoading.value = true
+            _actionFlags.update { it.copy(isSavingMetadata = true) }
             _error.value = null
-            val authors = authorsCsv.split(",").map { it.trim() }.filter { it.isNotEmpty() }
-            val tags = tagsCsv.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+            val authors = splitCommaList(form.authorsCsv)
+            val tags = splitCommaList(form.tagsCsv)
             val input = UpdateBookInput(
-                title = title.trim().ifEmpty { null },
-                description = description.trim().ifEmpty { null },
-                authors = authors.ifEmpty { null },
+                title = trimmedTitle,
+                subtitle = form.subtitle.trim().ifEmpty { null },
+                sortTitle = form.sortTitle.trim().ifEmpty { trimmedTitle },
+                authors = authors,
+                publisher = form.publisher.trim().ifEmpty { null },
+                publishedDate = form.publishedDate.trim().ifEmpty { null },
+                language = form.language.trim().ifEmpty { null },
+                isbn13 = form.isbn13.trim().ifEmpty { null },
+                isbn10 = form.isbn10.trim().ifEmpty { null },
                 tags = tags,
+                description = form.description.trim().ifEmpty { null },
             )
             when (val result = safeApiCall { api.updateBook(UUID.fromString(bookId), input) }) {
                 is ApiResult.Success -> {
-                    bookDao.upsert(result.data.toBookEntity())
-                    _statusMessage.value = "Metadata saved"
+                    var updatedBook = result.data
+                    val coverUrl = form.coverUrlToApply?.trim()?.takeIf { it.isNotEmpty() }
+                    var coverFailed = false
+                    if (coverUrl != null) {
+                        when (val coverResult = bookCoverClient.setBookCoverFromUrl(bookId, coverUrl)) {
+                            is ApiResult.Success -> updatedBook = coverResult.data
+                            is ApiResult.Failure -> {
+                                _error.value = coverResult.message
+                                coverFailed = true
+                            }
+                        }
+                    }
+                    bookDao.upsert(updatedBook.toBookEntity())
+                    if (!coverFailed) {
+                        _statusMessage.value = "Metadata saved"
+                        onSuccess()
+                    }
                 }
                 is ApiResult.Failure -> _error.value = result.message
             }
-            _isLoading.value = false
+            _actionFlags.update { it.copy(isSavingMetadata = false) }
         }
     }
 
     fun loadMetadataSuggestions() {
         viewModelScope.launch {
-            _isLoadingSuggestions.value = true
-            _error.value = null
+            _suggestionsState.update {
+                it.copy(isLoading = true, error = null)
+            }
             when (val result = safeApiCall { api.suggestBookMetadata(UUID.fromString(bookId)) }) {
                 is ApiResult.Success -> {
-                    _metadataSuggestions.value = result.data.items
-                    if (result.data.items.isEmpty()) {
-                        _statusMessage.value = "No external metadata matches found"
+                    _suggestionsState.update {
+                        it.copy(
+                            items = result.data.items,
+                            warnings = result.data.warnings.orEmpty(),
+                            isLoading = false,
+                            error = null,
+                        )
                     }
                 }
-                is ApiResult.Failure -> _error.value = result.message
+                is ApiResult.Failure -> {
+                    _suggestionsState.update {
+                        it.copy(
+                            isLoading = false,
+                            error = result.message,
+                        )
+                    }
+                }
             }
-            _isLoadingSuggestions.value = false
+        }
+    }
+
+    fun applyMetadataSuggestion(
+        suggestion: MetadataSuggestion,
+        applyCover: Boolean,
+        onSuccess: () -> Unit = {},
+    ) {
+        val key = "${suggestion.provider.value}:${suggestion.externalId}"
+        viewModelScope.launch {
+            _suggestionsState.update { it.copy(applyingKey = key, error = null) }
+            val input = UpdateBookInput(
+                title = suggestion.title,
+                subtitle = suggestion.subtitle,
+                authors = suggestion.authors,
+                publisher = suggestion.publisher,
+                publishedDate = suggestion.publishedDate,
+                language = suggestion.language,
+                isbn10 = suggestion.isbn10,
+                isbn13 = suggestion.isbn13,
+                tags = suggestion.tags,
+                description = suggestion.description,
+            )
+            when (val result = safeApiCall { api.updateBook(UUID.fromString(bookId), input) }) {
+                is ApiResult.Success -> {
+                    var updatedBook = result.data
+                    val coverUrl = if (applyCover) suggestion.coverUrl?.toString() else null
+                    var coverFailed = false
+                    if (!coverUrl.isNullOrBlank()) {
+                        when (val coverResult = bookCoverClient.setBookCoverFromUrl(bookId, coverUrl)) {
+                            is ApiResult.Success -> updatedBook = coverResult.data
+                            is ApiResult.Failure -> {
+                                _suggestionsState.update { it.copy(error = coverResult.message) }
+                                coverFailed = true
+                            }
+                        }
+                    }
+                    bookDao.upsert(updatedBook.toBookEntity())
+                    if (!coverFailed) {
+                        _statusMessage.value = "Metadata updated"
+                        clearMetadataSuggestions()
+                        onSuccess()
+                    }
+                }
+                is ApiResult.Failure -> {
+                    _suggestionsState.update { it.copy(error = result.message) }
+                }
+            }
+            _suggestionsState.update { it.copy(applyingKey = null) }
         }
     }
 
     fun clearMetadataSuggestions() {
-        _metadataSuggestions.value = emptyList()
+        _suggestionsState.value = SuggestionsState()
+    }
+
+    fun openCoverPicker() {
+        val state = uiState.value
+        val book = state.book ?: return
+        val fileId = book.primaryFileId ?: return
+        if (!book.primaryFileFormat.equals("pdf", ignoreCase = true)) return
+
+        closeCoverPicker()
+        _coverPicker.value = CoverPickerUiState(isLoadingDocument = true)
+
+        coverLoadJob = viewModelScope.launch {
+            val localFile = state.downloadedFile
+                ?.takeIf { it.format.equals("pdf", ignoreCase = true) }
+                ?.let { File(it.localPath) }
+                ?.takeIf { it.exists() && it.length() > 0L }
+
+            val targetFile: File
+            val deleteOnClose: Boolean
+            if (localFile != null) {
+                targetFile = localFile
+                deleteOnClose = false
+            } else {
+                val cacheFile = coverPageSessionFactory.tempPreviewFile(bookId)
+                when (val downloaded = bookCoverClient.downloadFileToCache(bookId, fileId, cacheFile)) {
+                    is ApiResult.Success -> {
+                        targetFile = downloaded.data
+                        deleteOnClose = true
+                    }
+                    is ApiResult.Failure -> {
+                        _coverPicker.update {
+                            it?.copy(
+                                isLoadingDocument = false,
+                                error = downloaded.message,
+                            )
+                        }
+                        return@launch
+                    }
+                }
+            }
+
+            try {
+                val document = coverPageSessionFactory.open(targetFile, deleteOnClose = deleteOnClose)
+                coverDocument = document
+                val pageCount = document.pageCount
+                if (pageCount <= 0) {
+                    _coverPicker.update {
+                        it?.copy(
+                            isLoadingDocument = false,
+                            pageCount = 0,
+                            error = "PDF contains no pages.",
+                        )
+                    }
+                    return@launch
+                }
+                _coverPicker.update {
+                    it?.copy(
+                        isLoadingDocument = false,
+                        isRenderingPage = true,
+                        currentPage = 1,
+                        pageCount = pageCount,
+                        error = null,
+                    )
+                }
+                renderCoverPreviewPage(1)
+            } catch (e: Exception) {
+                if (deleteOnClose) {
+                    runCatching { targetFile.delete() }
+                }
+                _coverPicker.update {
+                    it?.copy(
+                        isLoadingDocument = false,
+                        error = e.message ?: "Unable to open PDF preview.",
+                    )
+                }
+            }
+        }
+    }
+
+    fun previousCoverPage() {
+        val current = _coverPicker.value ?: return
+        if (current.isLoadingDocument || current.isSaving || current.currentPage <= 1) return
+        val targetPage = (current.currentPage - 1).coerceAtLeast(1)
+        _coverPicker.update { it?.copy(currentPage = targetPage, isRenderingPage = true, error = null) }
+        renderCoverPreviewPage(targetPage)
+    }
+
+    fun nextCoverPage() {
+        val current = _coverPicker.value ?: return
+        if (current.isLoadingDocument || current.isSaving || current.pageCount == 0 || current.currentPage >= current.pageCount) {
+            return
+        }
+        val targetPage = (current.currentPage + 1).coerceAtMost(current.pageCount)
+        _coverPicker.update { it?.copy(currentPage = targetPage, isRenderingPage = true, error = null) }
+        renderCoverPreviewPage(targetPage)
+    }
+
+    private fun renderCoverPreviewPage(pageNumber: Int) {
+        val document = coverDocument ?: return
+        coverRenderJob?.cancel()
+        coverRenderJob = viewModelScope.launch {
+            try {
+                val bitmap = document.renderPreview(pageNumber)
+                _coverPicker.update { current ->
+                    if (current?.currentPage != pageNumber) {
+                        current
+                    } else {
+                        current.copy(
+                            isRenderingPage = false,
+                            previewBitmap = bitmap,
+                            error = if (bitmap == null) "Unable to render page preview." else null,
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                _coverPicker.update {
+                    it?.copy(
+                        isRenderingPage = false,
+                        error = e.message ?: "Unable to render page preview.",
+                    )
+                }
+            }
+        }
+    }
+
+    fun selectCurrentCoverPage() {
+        val current = _coverPicker.value ?: return
+        val document = coverDocument ?: return
+        if (current.isLoadingDocument || current.isSaving || current.pageCount == 0) return
+
+        val pageNumber = current.currentPage
+        viewModelScope.launch {
+            _coverPicker.update { it?.copy(isSaving = true, error = null) }
+            try {
+                val jpegBytes = document.renderCoverJpegBytes(pageNumber)
+                if (jpegBytes == null || jpegBytes.isEmpty()) {
+                    _coverPicker.update {
+                        it?.copy(isSaving = false, error = "Unable to encode cover image.")
+                    }
+                    return@launch
+                }
+
+                val part = MultipartBody.Part.createFormData(
+                    name = "file",
+                    filename = "cover-page-$pageNumber.jpg",
+                    body = jpegBytes.toRequestBody(JPEG_MEDIA_TYPE),
+                )
+                when (val result = safeApiCall { api.setBookCover(UUID.fromString(bookId), part) }) {
+                    is ApiResult.Success -> {
+                        bookDao.upsert(result.data.toBookEntity())
+                        _statusMessage.value = "Cover updated"
+                        closeCoverPicker()
+                    }
+                    is ApiResult.Failure -> {
+                        _coverPicker.update {
+                            it?.copy(isSaving = false, error = result.message)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                _coverPicker.update {
+                    it?.copy(
+                        isSaving = false,
+                        error = e.message ?: "Failed to update cover image.",
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeCoverPicker() {
+        coverLoadJob?.cancel()
+        coverLoadJob = null
+        coverRenderJob?.cancel()
+        coverRenderJob = null
+        val doc = coverDocument
+        coverDocument = null
+        if (doc != null) {
+            runCatching { doc.close() }
+        }
+        _coverPicker.value = null
+    }
+
+    override fun onCleared() {
+        closeCoverPicker()
     }
 
     fun importPdfHighlights() {
@@ -366,6 +870,7 @@ class BookDetailViewModel @Inject constructor(
             _error.value = null
             when (val result = safeApiCall { api.importPDFHighlights(UUID.fromString(bookId)) }) {
                 is ApiResult.Success -> {
+                    syncAnnotationsToLocal(result.data.items)
                     _statusMessage.value = "Imported ${result.data.imported} highlights from PDF"
                 }
                 is ApiResult.Failure -> _error.value = result.message
@@ -374,9 +879,9 @@ class BookDetailViewModel @Inject constructor(
         }
     }
 
-    fun clearAllHighlights() {
+    fun clearAllHighlights(onSuccess: () -> Unit = {}) {
         viewModelScope.launch {
-            _isLoading.value = true
+            _actionFlags.update { it.copy(isClearingHighlights = true) }
             _error.value = null
             when (val result = safeApiCall { api.deleteAllAnnotations(UUID.fromString(bookId)) }) {
                 is ApiResult.Success -> {
@@ -392,16 +897,17 @@ class BookDetailViewModel @Inject constructor(
                     } else {
                         _statusMessage.value = "Cleared all highlights"
                     }
+                    onSuccess()
                 }
                 is ApiResult.Failure -> _error.value = result.message
             }
-            _isLoading.value = false
+            _actionFlags.update { it.copy(isClearingHighlights = false) }
         }
     }
 
     fun deleteBook() {
         viewModelScope.launch {
-            _isLoading.value = true
+            _actionFlags.update { it.copy(isDeletingBook = true) }
             _error.value = null
             when (val result = safeApiCall { api.deleteBook(UUID.fromString(bookId)) }) {
                 is ApiResult.Success -> {
@@ -420,11 +926,44 @@ class BookDetailViewModel @Inject constructor(
                 }
                 is ApiResult.Failure -> {
                     _error.value = result.message
-                    _isLoading.value = false
+                    _actionFlags.update { it.copy(isDeletingBook = false) }
                 }
             }
         }
     }
+
+    private suspend fun syncAnnotationsToLocal(items: List<Annotation>) {
+        annotationDao.clearSyncedForBook(bookId)
+        if (items.isEmpty()) return
+        annotationDao.upsertAll(
+            items.map { ann ->
+                val rectsJson = ann.position?.rects?.takeIf { it.isNotEmpty() }?.let { rects ->
+                    json.encodeToString(
+                        rects.map { r ->
+                            NormalizedRect(r.x, r.y, r.width, r.height)
+                        }
+                    )
+                }
+                AnnotationEntity(
+                    id = ann.id.toString(),
+                    bookId = bookId,
+                    location = ann.location,
+                    page = ann.page,
+                    quote = ann.quote,
+                    note = ann.note,
+                    color = ann.color,
+                    rectsJson = rectsJson,
+                    source = ann.source.value,
+                    createdAt = ann.createdAt,
+                    updatedAt = ann.updatedAt,
+                    pendingSync = false,
+                )
+            }
+        )
+    }
+
+    private fun splitCommaList(value: String): List<String> =
+        value.split(",").map { it.trim() }.filter { it.isNotEmpty() }
 
     private fun Book.toBookEntity(): BookEntity {
         val primary = files.firstOrNull { it.format.equals("pdf", ignoreCase = true) }
@@ -458,10 +997,19 @@ class BookDetailViewModel @Inject constructor(
         )
     }
 
+    private data class LocalBookSnapshot(
+        val book: BookEntity?,
+        val downloaded: DownloadedFileEntity?,
+        val progress: ReadingProgressEntity?,
+        val highlightCount: Int,
+        val workInfo: WorkInfo?,
+    )
+
     private data class LocalBookState(
         val book: BookEntity?,
         val downloaded: DownloadedFileEntity?,
         val progress: ReadingProgressEntity?,
+        val highlightCount: Int,
         val workInfo: WorkInfo?,
         val baseUrl: String,
     )
@@ -474,11 +1022,31 @@ class BookDetailViewModel @Inject constructor(
         val isDeleted: Boolean,
     )
 
+    private data class SuggestionsState(
+        val items: List<MetadataSuggestion> = emptyList(),
+        val warnings: List<String> = emptyList(),
+        val isLoading: Boolean = false,
+        val error: String? = null,
+        val applyingKey: String? = null,
+    )
+
+    private data class ActionFlags(
+        val isUpdatingStatus: Boolean = false,
+        val isClearingHighlights: Boolean = false,
+        val isDeletingBook: Boolean = false,
+        val isSavingMetadata: Boolean = false,
+    )
+
     private data class StatusBookState(
-        val suggestions: List<MetadataSuggestion>,
-        val isLoadingSuggestions: Boolean,
+        val suggestions: SuggestionsState,
+        val flags: ActionFlags,
+        val coverPicker: CoverPickerUiState?,
         val isLoading: Boolean,
         val statusMessage: String?,
         val error: String?,
     )
+
+    private companion object {
+        val JPEG_MEDIA_TYPE = "image/jpeg".toMediaType()
+    }
 }

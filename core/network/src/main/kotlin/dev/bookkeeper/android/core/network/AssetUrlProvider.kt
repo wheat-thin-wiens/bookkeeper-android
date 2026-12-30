@@ -6,6 +6,8 @@ import dev.bookkeeper.android.core.storage.ServerConfigStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import retrofit2.Response
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -19,16 +21,17 @@ class AssetUrlProvider @Inject constructor(
 ) {
     val serverBaseUrl: Flow<String> = serverConfigStore.sessionMetadata.map { it.serverUrl }
 
-    suspend fun coverUrl(bookId: String): String? {
-        val base = serverConfigStore.getServerUrl().trim().trimEnd('/')
-        if (base.isEmpty()) return null
-        return "$base/api/v1/books/$bookId/cover"
+    suspend fun coverUrl(bookId: String, cacheBust: String? = null): String? {
+        return coverUrlForBase(serverConfigStore.getServerUrl(), bookId, cacheBust)
     }
 
-    fun coverUrlForBase(baseUrl: String, bookId: String): String? {
+    fun coverUrlForBase(baseUrl: String, bookId: String, cacheBust: String? = null): String? {
         val base = baseUrl.trim().trimEnd('/')
         if (base.isEmpty()) return null
-        return "$base/api/v1/books/$bookId/cover"
+        val path = "$base/api/v1/books/$bookId/cover"
+        val version = cacheBust?.trim()?.takeIf { it.isNotEmpty() } ?: return path
+        val encoded = URLEncoder.encode(version, StandardCharsets.UTF_8.name())
+        return "$path?v=$encoded"
     }
 
     suspend fun fileDownloadUrl(

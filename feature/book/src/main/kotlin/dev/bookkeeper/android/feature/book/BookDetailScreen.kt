@@ -1,6 +1,5 @@
 package dev.bookkeeper.android.feature.book
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -9,28 +8,29 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.BookmarkAdd
 import androidx.compose.material.icons.outlined.BookmarkAdded
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Edit
-import androidx.compose.material.icons.outlined.MenuBook
+import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.Replay
 import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -39,13 +39,11 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -105,61 +103,44 @@ fun BookDetailScreen(
                 },
                 actions = {
                     if (state.book != null) {
-                        IconButton(
-                            onClick = {
+                        IconButton(onClick = { showOverflowMenu = true }) {
+                            Icon(Icons.Outlined.MoreVert, contentDescription = "Book actions")
+                        }
+                        BookActionsDropdownMenu(
+                            expanded = showOverflowMenu,
+                            state = state,
+                            onDismiss = { showOverflowMenu = false },
+                            onMarkAsRead = {
+                                showOverflowMenu = false
+                                viewModel.markAsRead()
+                            },
+                            onMarkAsUnread = {
+                                showOverflowMenu = false
+                                viewModel.markAsUnread()
+                            },
+                            onEditMetadata = {
+                                showOverflowMenu = false
                                 draftSuggestion = null
                                 showEditDialog = true
                             },
-                        ) {
-                            Icon(Icons.Outlined.Edit, contentDescription = "Edit metadata")
-                        }
-                        IconButton(onClick = { showOverflowMenu = true }) {
-                            Icon(Icons.Outlined.MoreVert, contentDescription = "More actions")
-                        }
-                        DropdownMenu(
-                            expanded = showOverflowMenu,
-                            onDismissRequest = { showOverflowMenu = false },
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("Lookup Metadata") },
-                                leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
-                                onClick = {
-                                    showOverflowMenu = false
-                                    viewModel.loadMetadataSuggestions()
-                                    showSuggestionsDialog = true
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Clear All Highlights") },
-                                leadingIcon = { Icon(Icons.Outlined.DeleteOutline, contentDescription = null) },
-                                onClick = {
-                                    showOverflowMenu = false
-                                    showClearHighlightsDialog = true
-                                },
-                            )
-                            if (state.isAdmin) {
-                                HorizontalDivider()
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            "Delete Book",
-                                            color = MaterialTheme.colorScheme.error,
-                                        )
-                                    },
-                                    leadingIcon = {
-                                        Icon(
-                                            Icons.Outlined.DeleteOutline,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.error,
-                                        )
-                                    },
-                                    onClick = {
-                                        showOverflowMenu = false
-                                        showDeleteBookDialog = true
-                                    },
-                                )
-                            }
-                        }
+                            onEditFromSuggestions = {
+                                showOverflowMenu = false
+                                viewModel.loadMetadataSuggestions()
+                                showSuggestionsDialog = true
+                            },
+                            onSetCoverFromPage = {
+                                showOverflowMenu = false
+                                viewModel.openCoverPicker()
+                            },
+                            onClearAllHighlights = {
+                                showOverflowMenu = false
+                                showClearHighlightsDialog = true
+                            },
+                            onDeleteBook = {
+                                showOverflowMenu = false
+                                showDeleteBookDialog = true
+                            },
+                        )
                     }
                 },
             )
@@ -219,7 +200,11 @@ fun BookDetailScreen(
                 ) {
                     Text(book.title, style = MaterialTheme.typography.titleLarge)
                     book.subtitle?.takeIf { it.isNotBlank() }?.let {
-                        Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(
+                            it,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                     if (book.authorsSummary.isNotBlank()) {
                         Text(book.authorsSummary, style = MaterialTheme.typography.titleSmall)
@@ -243,19 +228,47 @@ fun BookDetailScreen(
                 }
             }
 
-            state.progress?.let { prog ->
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    val pct = (prog.progress * 100).toInt().coerceIn(0, 100)
-                    val pageLabel = prog.page?.let { "Page $it • " }.orEmpty()
-                    Text("${pageLabel}$pct% read", style = MaterialTheme.typography.labelMedium)
-                    LinearProgressIndicator(
-                        progress = { prog.progress.coerceIn(0f, 1f) },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+            val progress = state.progress
+            when {
+                state.isRead -> {
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.CheckCircle,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = "Read",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                        }
+                    }
+                }
+                progress != null && progress.status.equals("reading", ignoreCase = true) -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        val pct = (progress.progress * 100).toInt().coerceIn(0, 100)
+                        val pageLabel = progress.page?.let { "Page $it • " }.orEmpty()
+                        Text("${pageLabel}$pct% read", style = MaterialTheme.typography.labelMedium)
+                        LinearProgressIndicator(
+                            progress = { progress.progress.coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                 }
             }
 
             // Primary actions: Read + Download/Offline
+            val isCurrentlyReading = progress?.status.equals("reading", ignoreCase = true)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -265,9 +278,9 @@ fun BookDetailScreen(
                         onClick = { onOpenReader(book.id) },
                         modifier = Modifier.weight(1f),
                     ) {
-                        Icon(Icons.Outlined.MenuBook, contentDescription = null)
+                        Icon(Icons.AutoMirrored.Outlined.MenuBook, contentDescription = null)
                         Spacer(Modifier.width(8.dp))
-                        Text(if ((state.progress?.progress ?: 0f) > 0f) "Continue Reading" else "Read")
+                        Text(if (isCurrentlyReading) "Continue Reading" else "Read")
                     }
                     OutlinedButton(onClick = viewModel::removeLocalCopy) {
                         Icon(Icons.Outlined.DeleteOutline, contentDescription = "Remove offline copy")
@@ -365,39 +378,59 @@ fun BookDetailScreen(
     }
 
     if (showEditDialog && state.book != null) {
-        val current = state.book!!
-        val suggestion = draftSuggestion
         EditMetadataDialog(
-            initialTitle = suggestion?.title ?: current.title,
-            initialAuthors = suggestion?.authors?.joinToString(", ") ?: current.authorsSummary,
-            initialTags = suggestion?.tags?.joinToString(", ") ?: current.tagsSummary,
-            initialDescription = suggestion?.description ?: current.description.orEmpty(),
+            book = state.book!!,
+            initialSuggestion = draftSuggestion,
+            isSaving = state.isSavingMetadata,
+            error = state.error,
             onDismiss = {
                 showEditDialog = false
                 draftSuggestion = null
             },
-            onSave = { title, authors, tags, desc ->
-                viewModel.updateMetadata(title, authors, tags, desc)
-                showEditDialog = false
-                draftSuggestion = null
+            onSave = { form ->
+                viewModel.updateMetadata(form) {
+                    showEditDialog = false
+                    draftSuggestion = null
+                }
             },
         )
     }
 
-    if (showSuggestionsDialog) {
+    if (showSuggestionsDialog && state.book != null) {
         MetadataSuggestionsDialog(
+            bookTitle = state.book!!.title,
             suggestions = state.metadataSuggestions,
+            warnings = state.metadataWarnings,
             isLoading = state.isLoadingSuggestions,
-            onSelect = { suggestion ->
+            error = state.suggestionsError,
+            applyingSuggestionKey = state.applyingSuggestionKey,
+            onApply = { suggestion, applyCover ->
+                viewModel.applyMetadataSuggestion(suggestion, applyCover) {
+                    showSuggestionsDialog = false
+                }
+            },
+            onReviewInEditor = { suggestion ->
                 draftSuggestion = suggestion
                 showSuggestionsDialog = false
                 viewModel.clearMetadataSuggestions()
                 showEditDialog = true
             },
+            onRefresh = viewModel::loadMetadataSuggestions,
             onDismiss = {
                 showSuggestionsDialog = false
                 viewModel.clearMetadataSuggestions()
             },
+        )
+    }
+
+    state.coverPicker?.let { pickerState ->
+        PickCoverPageDialog(
+            bookTitle = state.book?.title.orEmpty(),
+            pickerState = pickerState,
+            onPrevious = viewModel::previousCoverPage,
+            onNext = viewModel::nextCoverPage,
+            onSelect = viewModel::selectCurrentCoverPage,
+            onDismiss = viewModel::closeCoverPicker,
         )
     }
 
@@ -412,222 +445,132 @@ fun BookDetailScreen(
     }
 
     if (showClearHighlightsDialog) {
-        val isPdf = state.book?.primaryFileFormat.equals("pdf", ignoreCase = true)
-        AlertDialog(
-            onDismissRequest = { showClearHighlightsDialog = false },
-            title = { Text("Clear All Highlights?") },
-            text = {
-                Text(
-                    if (isPdf) {
-                        "This deletes all of your highlights and annotations for this book and strips embedded highlights from the stored PDF."
-                    } else {
-                        "This deletes all of your highlights and annotations for this book."
-                    }
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        viewModel.clearAllHighlights()
-                        showClearHighlightsDialog = false
-                    },
-                ) {
-                    Text("Clear", color = MaterialTheme.colorScheme.error)
+        ClearHighlightsDialog(
+            bookTitle = state.book?.title.orEmpty(),
+            highlightCount = state.highlightCount,
+            isPdf = state.hasPdfFile,
+            isClearing = state.isClearingHighlights,
+            onConfirm = {
+                viewModel.clearAllHighlights {
+                    showClearHighlightsDialog = false
                 }
             },
-            dismissButton = {
-                TextButton(onClick = { showClearHighlightsDialog = false }) {
-                    Text("Cancel")
-                }
-            },
+            onDismiss = { showClearHighlightsDialog = false },
         )
     }
 
     if (showDeleteBookDialog) {
-        val title = state.book?.title.orEmpty()
-        AlertDialog(
-            onDismissRequest = { showDeleteBookDialog = false },
-            title = { Text("Delete Book?") },
-            text = {
-                Text("Permanently delete \"$title\" from the server catalog? This cannot be undone.")
+        DeleteBookDialog(
+            bookTitle = state.book?.title.orEmpty(),
+            isDeleting = state.isDeletingBook,
+            onConfirm = {
+                viewModel.deleteBook()
+                showDeleteBookDialog = false
             },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        viewModel.deleteBook()
-                        showDeleteBookDialog = false
-                    },
-                ) {
-                    Text("Delete", color = MaterialTheme.colorScheme.error)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showDeleteBookDialog = false }) {
-                    Text("Cancel")
-                }
-            },
+            onDismiss = { showDeleteBookDialog = false },
         )
     }
 }
 
 @Composable
-private fun EditMetadataDialog(
-    initialTitle: String,
-    initialAuthors: String,
-    initialTags: String,
-    initialDescription: String,
+private fun BookActionsDropdownMenu(
+    expanded: Boolean,
+    state: BookDetailUiState,
     onDismiss: () -> Unit,
-    onSave: (String, String, String, String) -> Unit,
+    onMarkAsRead: () -> Unit,
+    onMarkAsUnread: () -> Unit,
+    onEditMetadata: () -> Unit,
+    onEditFromSuggestions: () -> Unit,
+    onSetCoverFromPage: () -> Unit,
+    onClearAllHighlights: () -> Unit,
+    onDeleteBook: () -> Unit,
 ) {
-    var title by remember(initialTitle) { mutableStateOf(initialTitle) }
-    var authors by remember(initialAuthors) { mutableStateOf(initialAuthors) }
-    var tags by remember(initialTags) { mutableStateOf(initialTags) }
-    var description by remember(initialDescription) { mutableStateOf(initialDescription) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Edit Metadata") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = title,
-                    onValueChange = { title = it },
-                    label = { Text("Title") },
-                    singleLine = true,
-                )
-                OutlinedTextField(
-                    value = authors,
-                    onValueChange = { authors = it },
-                    label = { Text("Authors (comma-separated)") },
-                    singleLine = true,
-                )
-                OutlinedTextField(
-                    value = tags,
-                    onValueChange = { tags = it },
-                    label = { Text("Tags (comma-separated)") },
-                    singleLine = true,
-                )
-                OutlinedTextField(
-                    value = description,
-                    onValueChange = { description = it },
-                    label = { Text("Description") },
-                    minLines = 3,
-                    maxLines = 5,
-                )
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = { onSave(title, authors, tags, description) }) {
-                Text("Save")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel")
-            }
-        },
+    val clearHighlightsEnabled = state.highlightCount > 0 && !state.isClearingHighlights
+    val clearHighlightsColor = MaterialTheme.colorScheme.error.copy(
+        alpha = if (clearHighlightsEnabled) 1f else 0.38f,
     )
-}
-
-@Composable
-private fun NewCategoryDialog(
-    onDismiss: () -> Unit,
-    onCreate: (String, String?) -> Unit,
-) {
-    var name by remember { mutableStateOf("") }
-    var description by remember { mutableStateOf("") }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("New Category") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text("Name") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = description,
-                    onValueChange = { description = it },
-                    label = { Text("Description (optional)") },
-                    minLines = 2,
-                    maxLines = 4,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-        },
-        confirmButton = {
-            TextButton(
-                onClick = { onCreate(name, description) },
-                enabled = name.trim().isNotEmpty(),
-            ) {
-                Text("Create & Add")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel")
-            }
-        },
+    val deleteBookEnabled = !state.isDeletingBook
+    val deleteBookColor = MaterialTheme.colorScheme.error.copy(
+        alpha = if (deleteBookEnabled) 1f else 0.38f,
     )
-}
 
-@Composable
-private fun MetadataSuggestionsDialog(
-    suggestions: List<MetadataSuggestion>,
-    isLoading: Boolean,
-    onSelect: (MetadataSuggestion) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    AlertDialog(
+    DropdownMenu(
+        expanded = expanded,
         onDismissRequest = onDismiss,
-        title = { Text("Metadata Suggestions") },
-        text = {
-            when {
-                isLoading -> {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 16.dp),
-                        horizontalArrangement = Arrangement.Center,
-                    ) {
-                        CircularProgressIndicator()
-                    }
-                }
-                suggestions.isEmpty() -> {
-                    Text("No matches found from external providers.")
-                }
-                else -> {
-                    LazyColumn(
-                        modifier = Modifier.heightIn(max = 360.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        items(suggestions, key = { "${it.provider.value}:${it.externalId}" }) { item ->
-                            ListItem(
-                                headlineContent = { Text(item.title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
-                                supportingContent = {
-                                    val sub = buildList {
-                                        if (item.authors.isNotEmpty()) add(item.authors.joinToString(", "))
-                                        item.publishedDate?.let { add(it) }
-                                        add(item.provider.value)
-                                    }.joinToString(" • ")
-                                    Text(sub, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                },
-                                modifier = Modifier.clickable { onSelect(item) },
-                            )
-                            HorizontalDivider()
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Close")
-            }
-        },
-    )
+    ) {
+        // Section 1: Reading status
+        DropdownMenuItem(
+            text = { Text("Mark as read") },
+            leadingIcon = { Icon(Icons.Outlined.Check, contentDescription = null) },
+            enabled = !state.isRead && !state.isUpdatingStatus,
+            onClick = onMarkAsRead,
+        )
+        DropdownMenuItem(
+            text = { Text("Mark as unread") },
+            leadingIcon = { Icon(Icons.Outlined.Replay, contentDescription = null) },
+            enabled = !state.isUnread && !state.isUpdatingStatus,
+            onClick = onMarkAsUnread,
+        )
+
+        HorizontalDivider()
+
+        // Section 2: Metadata & cover
+        DropdownMenuItem(
+            text = { Text("Edit metadata") },
+            leadingIcon = { Icon(Icons.Outlined.Edit, contentDescription = null) },
+            onClick = onEditMetadata,
+        )
+        DropdownMenuItem(
+            text = { Text("Edit from suggestions") },
+            leadingIcon = { Icon(Icons.Outlined.Search, contentDescription = null) },
+            onClick = onEditFromSuggestions,
+        )
+        if (state.hasPdfFile) {
+            DropdownMenuItem(
+                text = { Text("Set cover from page") },
+                leadingIcon = { Icon(Icons.Outlined.Image, contentDescription = null) },
+                onClick = onSetCoverFromPage,
+            )
+        }
+
+        HorizontalDivider()
+
+        // Section 3: Destructive actions
+        DropdownMenuItem(
+            text = {
+                Text(
+                    text = "Clear all highlights",
+                    color = clearHighlightsColor,
+                )
+            },
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Outlined.DeleteOutline,
+                    contentDescription = null,
+                    tint = clearHighlightsColor,
+                )
+            },
+            enabled = clearHighlightsEnabled,
+            onClick = onClearAllHighlights,
+        )
+        if (state.isAdmin) {
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = "Delete book",
+                        color = deleteBookColor,
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Outlined.DeleteOutline,
+                        contentDescription = null,
+                        tint = deleteBookColor,
+                    )
+                },
+                enabled = deleteBookEnabled,
+                onClick = onDeleteBook,
+            )
+        }
+    }
 }
