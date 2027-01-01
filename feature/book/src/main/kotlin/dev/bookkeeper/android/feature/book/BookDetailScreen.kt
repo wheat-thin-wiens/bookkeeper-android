@@ -344,16 +344,6 @@ fun BookDetailScreen(
                 Text(if (state.isInReadingList) "In Reading List" else "Add to Reading List")
             }
 
-            if (book.primaryFileFormat.equals("pdf", ignoreCase = true)) {
-                OutlinedButton(
-                    onClick = viewModel::importPdfHighlights,
-                    enabled = !state.isLoading,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("Import Embedded PDF Highlights")
-                }
-            }
-
             if (!book.description.isNullOrBlank()) {
                 HorizontalDivider()
                 Text("Description", style = MaterialTheme.typography.titleMedium)
@@ -390,6 +380,19 @@ fun BookDetailScreen(
                     leadingIcon = { Icon(Icons.Outlined.Add, contentDescription = null) },
                 )
             }
+
+            BookHighlightsSection(
+                highlightedQuotes = state.highlightedQuotes,
+                hasPdfFile = state.hasPdfFile,
+                isLoading = state.isLoadingHighlights,
+                error = state.highlightsError,
+                isImportingPdf = state.isImportingPdfHighlights,
+                importNotice = state.pdfImportNotice,
+                importError = state.pdfImportError,
+                newlyImportedIds = state.newlyImportedHighlightIds,
+                onImportPdfHighlights = viewModel::importPdfHighlights,
+                onRetry = viewModel::retryLoadHighlights,
+            )
         }
     }
 

@@ -15,9 +15,11 @@ import dev.bookkeeper.android.core.network.ApiResult
 import dev.bookkeeper.android.core.network.AssetUrlProvider
 import dev.bookkeeper.android.core.network.BookCoverClient
 import dev.bookkeeper.android.core.network.generated.apis.DefaultApi
+import dev.bookkeeper.android.core.network.generated.models.Annotation
 import dev.bookkeeper.android.core.network.generated.models.Author
 import dev.bookkeeper.android.core.network.generated.models.Book
 import dev.bookkeeper.android.core.network.generated.models.BookFile
+import dev.bookkeeper.android.core.network.generated.models.ImportPDFResult
 import dev.bookkeeper.android.core.network.generated.models.ListAnnotations200Response
 import dev.bookkeeper.android.core.network.generated.models.ListBookShelves200Response
 import dev.bookkeeper.android.core.network.generated.models.ListReadingList200Response
@@ -130,6 +132,12 @@ class BookDetailViewModelTest {
             progressFlow.value = null
         }
         every { annotationDao.observeByBookId(bookUuid.toString()) } returns annotationsFlow
+        coEvery { annotationDao.upsertAll(any()) } answers {
+            val incoming = firstArg<List<AnnotationEntity>>()
+            val byId = annotationsFlow.value.associateBy { it.id }.toMutableMap()
+            incoming.forEach { byId[it.id] = it }
+            annotationsFlow.value = byId.values.toList()
+        }
         coEvery { annotationDao.deleteAllForBook(bookUuid.toString()) } answers {
             annotationsFlow.value = emptyList()
         }
@@ -448,7 +456,181 @@ class BookDetailViewModelTest {
 
         assertTrue(cleared)
         assertEquals(0, vm.uiState.value.highlightCount)
+        assertTrue(vm.uiState.value.highlightedQuotes.isEmpty())
         coVerify { api.deleteAllAnnotations(bookUuid) }
+        collectJob.cancel()
+    }
+
+    @Test
+    fun highlightedQuotes_filtersBlankQuotesAndSortsByPage() = runTest {
+        annotationsFlow.value = listOf(
+            AnnotationEntity(
+                id = "ann-20",
+                bookId = bookUuid.toString(),
+                location = "page:20",
+                page = 20,
+                quote = "Later quote",
+                createdAt = "2026-12-30T10:00:00Z",
+                updatedAt = "2026-12-30T10:00:00Z",
+            ),
+            AnnotationEntity(
+                id = "ann-blank",
+                bookId = bookUuid.toString(),
+                location = "page:1",
+                page = 1,
+                quote = "   ",
+                createdAt = "2026-12-30T10:00:00Z",
+                updatedAt = "2026-12-30T10:00:00Z",
+            ),
+            AnnotationEntity(
+                id = "ann-null-page",
+                bookId = bookUuid.toString(),
+                location = "epubcfi(/6/4!/4/2)",
+                page = null,
+                quote = "Pageless quote",
+                createdAt = "2026-12-30T10:00:00Z",
+                updatedAt = "2026-12-30T10:00:00Z",
+            ),
+            AnnotationEntity(
+                id = "ann-5",
+                bookId = bookUuid.toString(),
+                location = "page:5",
+                page = 5,
+                quote = "Earlier quote",
+                createdAt = "2026-12-30T10:00:00Z",
+                updatedAt = "2026-12-30T10:00:00Z",
+            ),
+        )
+
+        val vm = createViewModel()
+        val collectJob = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            vm.uiState.collect()
+        }
+        advanceUntilIdle()
+
+        assertEquals(4, vm.uiState.value.highlightCount)
+        assertEquals(
+            listOf("ann-5", "ann-20", "ann-null-page"),
+            vm.uiState.value.highlightedQuotes.map { it.id },
+        )
+        collectJob.cancel()
+    }
+
+    @Test
+    fun importPdfHighlights_setsNoticeAndNewIdsAndClearsOnDeleteAll() = runTest {
+        val existingId = UUID.randomUUID()
+        val addedId = UUID.randomUUID()
+        annotationsFlow.value = listOf(
+            AnnotationEntity(
+                id = existingId.toString(),
+                bookId = bookUuid.toString(),
+                location = "page:10",
+                page = 10,
+                quote = "Existing quote",
+                source = PDF_IMPORT_SOURCE,
+                createdAt = "2026-12-30T10:00:00Z",
+                updatedAt = "2026-12-30T10:00:00Z",
+            )
+        )
+        coEvery { api.importPDFHighlights(bookUuid) } returns Response.success(
+            ImportPDFResult(
+                imported = 1,
+                items = listOf(
+                    Annotation(
+                        id = existingId,
+                        userId = userUuid,
+                        bookId = bookUuid,
+                        location = "page:10",
+                        page = 10,
+                        quote = "Existing quote",
+                        color = "yellow",
+                        source = Annotation.Source.PDF_IMPORT,
+                        createdAt = "2026-12-30T10:00:00Z",
+                        updatedAt = "2026-12-30T10:00:00Z",
+                    ),
+                    Annotation(
+                        id = addedId,
+                        userId = userUuid,
+                        bookId = bookUuid,
+                        location = "page:22",
+                        page = 22,
+                        quote = "New quote",
+                        color = "green",
+                        source = Annotation.Source.PDF_IMPORT,
+                        createdAt = "2026-12-30T11:00:00Z",
+                        updatedAt = "2026-12-30T11:00:00Z",
+                    ),
+                ),
+            )
+        )
+        coEvery { api.deleteAllAnnotations(bookUuid) } returns Response.success(Unit)
+
+        val vm = createViewModel()
+        val collectJob = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            vm.uiState.collect()
+        }
+        advanceUntilIdle()
+
+        vm.importPdfHighlights()
+        advanceUntilIdle()
+
+        assertEquals(
+            "Imported 1 new highlight (1 already registered).",
+            vm.uiState.value.pdfImportNotice,
+        )
+        assertEquals(setOf(addedId.toString()), vm.uiState.value.newlyImportedHighlightIds)
+        assertEquals(2, vm.uiState.value.highlightedQuotes.size)
+
+        vm.clearAllHighlights()
+        advanceUntilIdle()
+
+        assertNull(vm.uiState.value.pdfImportNotice)
+        assertTrue(vm.uiState.value.newlyImportedHighlightIds.isEmpty())
+        collectJob.cancel()
+    }
+
+    @Test
+    fun retryLoadHighlights_recoversFromInitialFailure() = runTest {
+        coEvery { api.listAnnotations(bookUuid) } returnsMany listOf(
+            Response.error(
+                500,
+                "{\"error\":\"server error\"}".toResponseBody("application/json".toMediaType()),
+            ),
+            Response.success(
+                ListAnnotations200Response(
+                    items = listOf(
+                        Annotation(
+                            id = UUID.randomUUID(),
+                            userId = userUuid,
+                            bookId = bookUuid,
+                            location = "page:7",
+                            page = 7,
+                            quote = "Recovered quote",
+                            color = "blue",
+                            source = Annotation.Source.USER,
+                            createdAt = "2026-12-30T10:00:00Z",
+                            updatedAt = "2026-12-30T10:00:00Z",
+                        )
+                    )
+                )
+            ),
+        )
+
+        val vm = createViewModel()
+        val collectJob = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            vm.uiState.collect()
+        }
+        advanceUntilIdle()
+
+        assertNotNull(vm.uiState.value.highlightsError)
+        assertTrue(vm.uiState.value.highlightedQuotes.isEmpty())
+
+        vm.retryLoadHighlights()
+        advanceUntilIdle()
+
+        assertNull(vm.uiState.value.highlightsError)
+        assertEquals(1, vm.uiState.value.highlightedQuotes.size)
+        assertEquals("Recovered quote", vm.uiState.value.highlightedQuotes.first().quote)
         collectJob.cancel()
     }
 

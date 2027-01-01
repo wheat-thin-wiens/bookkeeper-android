@@ -38,6 +38,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -85,6 +86,13 @@ data class BookDetailUiState(
     val isDownloading: Boolean = false,
     val progress: ReadingProgressEntity? = null,
     val highlightCount: Int = 0,
+    val highlightedQuotes: List<AnnotationEntity> = emptyList(),
+    val isLoadingHighlights: Boolean = false,
+    val highlightsError: String? = null,
+    val isImportingPdfHighlights: Boolean = false,
+    val pdfImportNotice: String? = null,
+    val pdfImportError: String? = null,
+    val newlyImportedHighlightIds: Set<String> = emptySet(),
     val allCategories: List<Shelf> = emptyList(),
     val bookCategoryIds: Set<String> = emptySet(),
     val isInReadingList: Boolean = false,
@@ -142,6 +150,7 @@ class BookDetailViewModel @Inject constructor(
 
     private val _suggestionsState = MutableStateFlow(SuggestionsState())
     private val _actionFlags = MutableStateFlow(ActionFlags())
+    private val _highlightsState = MutableStateFlow(HighlightsState())
     private val _coverPicker = MutableStateFlow<CoverPickerUiState?>(null)
     private val _isLoading = MutableStateFlow(false)
     private val _statusMessage = MutableStateFlow<String?>(null)
@@ -162,7 +171,7 @@ class BookDetailViewModel @Inject constructor(
             book = book,
             downloaded = downloaded,
             progress = progress,
-            highlightCount = annotations.size,
+            annotations = annotations,
             workInfo = workInfo,
         )
     }
@@ -175,7 +184,7 @@ class BookDetailViewModel @Inject constructor(
             book = snapshot.book,
             downloaded = snapshot.downloaded,
             progress = snapshot.progress,
-            highlightCount = snapshot.highlightCount,
+            annotations = snapshot.annotations,
             workInfo = snapshot.workInfo,
             baseUrl = baseUrl,
         )
@@ -200,13 +209,16 @@ class BookDetailViewModel @Inject constructor(
     private val statusFlow = combine(
         _suggestionsState,
         _actionFlags,
+        _highlightsState,
         _coverPicker,
-        _isLoading,
-        combine(_statusMessage, _error) { status, error -> status to error },
-    ) { suggestions, flags, coverPicker, loading, (status, error) ->
+        combine(_isLoading, _statusMessage, _error) { loading, status, error ->
+            Triple(loading, status, error)
+        },
+    ) { suggestions, flags, highlights, coverPicker, (loading, status, error) ->
         StatusBookState(
             suggestions = suggestions,
             flags = flags,
+            highlights = highlights,
             coverPicker = coverPicker,
             isLoading = loading,
             statusMessage = status,
@@ -241,7 +253,14 @@ class BookDetailViewModel @Inject constructor(
             downloadProgress = pct,
             isDownloading = downloading,
             progress = local.progress,
-            highlightCount = local.highlightCount,
+            highlightCount = local.annotations.size,
+            highlightedQuotes = filterHighlightedQuotes(local.annotations),
+            isLoadingHighlights = status.highlights.isLoading,
+            highlightsError = status.highlights.error,
+            isImportingPdfHighlights = status.highlights.isImporting,
+            pdfImportNotice = status.highlights.importNotice,
+            pdfImportError = status.highlights.importError,
+            newlyImportedHighlightIds = status.highlights.newlyImportedIds,
             allCategories = catSession.allCategories,
             bookCategoryIds = catSession.bookCategoryIds,
             isInReadingList = catSession.isInReadingList,
@@ -297,9 +316,15 @@ class BookDetailViewModel @Inject constructor(
                 }
             }
 
-            val annResult = safeApiCall { api.listAnnotations(uuid) }
-            if (annResult is ApiResult.Success) {
-                syncAnnotationsToLocal(annResult.data.items)
+            _highlightsState.update { it.copy(isLoading = true, error = null) }
+            when (val annResult = safeApiCall { api.listAnnotations(uuid) }) {
+                is ApiResult.Success -> {
+                    syncAnnotationsToLocal(annResult.data.items)
+                    _highlightsState.update { it.copy(isLoading = false, error = null) }
+                }
+                is ApiResult.Failure -> {
+                    _highlightsState.update { it.copy(isLoading = false, error = annResult.message) }
+                }
             }
 
             val categoriesResult = safeApiCall { api.listShelves() }
@@ -864,18 +889,56 @@ class BookDetailViewModel @Inject constructor(
         closeCoverPicker()
     }
 
-    fun importPdfHighlights() {
+    fun retryLoadHighlights() {
         viewModelScope.launch {
-            _isLoading.value = true
-            _error.value = null
+            _highlightsState.update { it.copy(isLoading = true, error = null) }
+            when (val annResult = safeApiCall { api.listAnnotations(UUID.fromString(bookId)) }) {
+                is ApiResult.Success -> {
+                    syncAnnotationsToLocal(annResult.data.items)
+                    _highlightsState.update { it.copy(isLoading = false, error = null) }
+                }
+                is ApiResult.Failure -> {
+                    _highlightsState.update { it.copy(isLoading = false, error = annResult.message) }
+                }
+            }
+        }
+    }
+
+    fun importPdfHighlights() {
+        if (_highlightsState.value.isImporting) return
+        viewModelScope.launch {
+            val previousAnnotations = annotationDao.observeByBookId(bookId).first()
+            _highlightsState.update {
+                it.copy(
+                    isImporting = true,
+                    importNotice = null,
+                    importError = null,
+                    newlyImportedIds = emptySet(),
+                )
+            }
             when (val result = safeApiCall { api.importPDFHighlights(UUID.fromString(bookId)) }) {
                 is ApiResult.Success -> {
+                    val summary = summarizePdfImport(previousAnnotations, result.data.items)
                     syncAnnotationsToLocal(result.data.items)
-                    _statusMessage.value = "Imported ${result.data.imported} highlights from PDF"
+                    _highlightsState.update {
+                        it.copy(
+                            isImporting = false,
+                            error = null,
+                            importNotice = summary.message,
+                            importError = null,
+                            newlyImportedIds = summary.newIds,
+                        )
+                    }
                 }
-                is ApiResult.Failure -> _error.value = result.message
+                is ApiResult.Failure -> {
+                    _highlightsState.update {
+                        it.copy(
+                            isImporting = false,
+                            importError = result.message,
+                        )
+                    }
+                }
             }
-            _isLoading.value = false
         }
     }
 
@@ -886,6 +949,13 @@ class BookDetailViewModel @Inject constructor(
             when (val result = safeApiCall { api.deleteAllAnnotations(UUID.fromString(bookId)) }) {
                 is ApiResult.Success -> {
                     annotationDao.deleteAllForBook(bookId)
+                    _highlightsState.update {
+                        it.copy(
+                            importNotice = null,
+                            importError = null,
+                            newlyImportedIds = emptySet(),
+                        )
+                    }
                     // If a local PDF copy exists, remove it so the next download gets the stripped file
                     val downloaded = uiState.value.downloadedFile
                     if (downloaded != null && downloaded.format.equals("pdf", ignoreCase = true)) {
@@ -1001,7 +1071,7 @@ class BookDetailViewModel @Inject constructor(
         val book: BookEntity?,
         val downloaded: DownloadedFileEntity?,
         val progress: ReadingProgressEntity?,
-        val highlightCount: Int,
+        val annotations: List<AnnotationEntity>,
         val workInfo: WorkInfo?,
     )
 
@@ -1009,7 +1079,7 @@ class BookDetailViewModel @Inject constructor(
         val book: BookEntity?,
         val downloaded: DownloadedFileEntity?,
         val progress: ReadingProgressEntity?,
-        val highlightCount: Int,
+        val annotations: List<AnnotationEntity>,
         val workInfo: WorkInfo?,
         val baseUrl: String,
     )
@@ -1037,9 +1107,19 @@ class BookDetailViewModel @Inject constructor(
         val isSavingMetadata: Boolean = false,
     )
 
+    private data class HighlightsState(
+        val isLoading: Boolean = false,
+        val error: String? = null,
+        val isImporting: Boolean = false,
+        val importNotice: String? = null,
+        val importError: String? = null,
+        val newlyImportedIds: Set<String> = emptySet(),
+    )
+
     private data class StatusBookState(
         val suggestions: SuggestionsState,
         val flags: ActionFlags,
+        val highlights: HighlightsState,
         val coverPicker: CoverPickerUiState?,
         val isLoading: Boolean,
         val statusMessage: String?,
