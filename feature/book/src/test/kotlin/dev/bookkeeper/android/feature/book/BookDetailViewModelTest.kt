@@ -23,8 +23,11 @@ import dev.bookkeeper.android.core.network.generated.models.ImportPDFResult
 import dev.bookkeeper.android.core.network.generated.models.ListAnnotations200Response
 import dev.bookkeeper.android.core.network.generated.models.ListBookShelves200Response
 import dev.bookkeeper.android.core.network.generated.models.ListReadingList200Response
+import dev.bookkeeper.android.core.network.generated.models.ListTags200Response
 import dev.bookkeeper.android.core.network.generated.models.MetadataSuggestion
 import dev.bookkeeper.android.core.network.generated.models.ReadingProgress
+import dev.bookkeeper.android.core.network.generated.models.TagSummary
+import dev.bookkeeper.android.core.network.generated.models.UpdateBookInput
 import dev.bookkeeper.android.core.network.generated.models.UpsertReadingProgressInput
 import dev.bookkeeper.android.core.storage.BookFileStore
 import dev.bookkeeper.android.core.storage.ServerConfigStore
@@ -154,6 +157,7 @@ class BookDetailViewModelTest {
         coEvery { api.listShelves() } returns Response.success(ListBookShelves200Response(items = emptyList()))
         coEvery { api.listBookShelves(bookUuid) } returns Response.success(ListBookShelves200Response(items = emptyList()))
         coEvery { api.listReadingList() } returns Response.success(ListReadingList200Response(items = emptyList()))
+        coEvery { api.listTags() } returns Response.success(ListTags200Response(items = emptyList()))
     }
 
     @After
@@ -322,7 +326,7 @@ class BookDetailViewModelTest {
                 language = "en",
                 isbn13 = "9781234567890",
                 isbn10 = "1234567890",
-                tagsCsv = "tech, kotlin",
+                tags = listOf("tech", "kotlin"),
                 description = "Desc",
                 coverUrlToApply = "https://covers.example/1.jpg",
             ),
@@ -336,6 +340,81 @@ class BookDetailViewModelTest {
             "https://books.example/api/v1/books/$bookUuid/cover?v=2026-12-30T13%3A00%3A05Z",
             vm.uiState.value.coverUrl,
         )
+        collectJob.cancel()
+    }
+
+    @Test
+    fun refresh_loadsAvailableTagsSortedByPopularityThenName() = runTest {
+        coEvery { api.listTags() } returns Response.success(
+            ListTags200Response(
+                items = listOf(
+                    TagSummary(UUID.randomUUID(), "zeta", 1L, "2026-01-01T00:00:00Z"),
+                    TagSummary(UUID.randomUUID(), "kotlin", 4L, "2026-01-01T00:00:00Z"),
+                    TagSummary(UUID.randomUUID(), "alpha", 1L, "2026-01-01T00:00:00Z"),
+                )
+            )
+        )
+
+        val vm = createViewModel()
+        val collectJob = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            vm.uiState.collect()
+        }
+        advanceUntilIdle()
+
+        assertEquals(listOf("kotlin", "alpha", "zeta"), vm.uiState.value.availableTags)
+        collectJob.cancel()
+    }
+
+    @Test
+    fun updateMetadata_normalizesTagsAndRefreshesAvailableTags() = runTest {
+        val capturedInputs = mutableListOf<UpdateBookInput>()
+        val updatedBook = sampleApiBook(
+            title = "Sample Book",
+            tags = listOf("Kotlin", "Android"),
+            updatedAt = "2026-12-30T13:10:00Z",
+        )
+        coEvery { api.updateBook(bookUuid, capture(capturedInputs)) } returns Response.success(updatedBook)
+        coEvery { api.listTags() } returnsMany listOf(
+            Response.success(ListTags200Response(items = emptyList())),
+            Response.success(
+                ListTags200Response(
+                    items = listOf(
+                        TagSummary(UUID.randomUUID(), "Kotlin", 2L, "2026-01-01T00:00:00Z"),
+                        TagSummary(UUID.randomUUID(), "Android", 1L, "2026-01-01T00:00:00Z"),
+                    )
+                )
+            ),
+        )
+
+        val vm = createViewModel()
+        val collectJob = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            vm.uiState.collect()
+        }
+        advanceUntilIdle()
+
+        var succeeded = false
+        vm.updateMetadata(
+            form = MetadataEditForm(
+                title = "Sample Book",
+                subtitle = "",
+                sortTitle = "Sample Book",
+                authorsCsv = "Jane Doe",
+                publisher = "",
+                publishedDate = "",
+                language = "",
+                isbn13 = "",
+                isbn10 = "",
+                tags = listOf(" Kotlin ", "kotlin", "", "Android"),
+                description = "",
+            ),
+            onSuccess = { succeeded = true },
+        )
+        advanceUntilIdle()
+
+        assertTrue(succeeded)
+        assertEquals(listOf("Kotlin", "Android"), capturedInputs.single().tags)
+        assertEquals("Kotlin, Android", vm.uiState.value.book?.tagsSummary)
+        assertEquals(listOf("Kotlin", "Android"), vm.uiState.value.availableTags)
         collectJob.cancel()
     }
 
@@ -654,6 +733,7 @@ class BookDetailViewModelTest {
     private fun sampleApiBook(
         title: String = "Sample PDF Book",
         hasCover: Boolean = true,
+        tags: List<String> = listOf("science"),
         updatedAt: String = "2026-12-30T09:00:00Z",
     ): Book = Book(
         id = bookUuid,
@@ -668,7 +748,7 @@ class BookDetailViewModelTest {
                 role = "author",
             )
         ),
-        tags = listOf("science"),
+        tags = tags,
         files = listOf(
             BookFile(
                 id = fileUuid,

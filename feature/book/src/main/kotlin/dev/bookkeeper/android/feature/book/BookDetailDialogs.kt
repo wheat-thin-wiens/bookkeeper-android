@@ -9,6 +9,8 @@ import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -25,8 +27,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -35,9 +40,13 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.InputChip
+import androidx.compose.material3.InputChipDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SuggestionChip
+import androidx.compose.material3.SuggestionChipDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -57,6 +66,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
@@ -75,6 +85,7 @@ private fun MetadataSuggestion.Provider.displayName(): String = when (this) {
 @Composable
 internal fun EditMetadataDialog(
     book: BookEntity,
+    availableTags: List<String>,
     initialSuggestion: MetadataSuggestion?,
     isSaving: Boolean,
     error: String?,
@@ -102,8 +113,13 @@ internal fun EditMetadataDialog(
     var language by remember(book.id, initialSuggestion) {
         mutableStateOf(initialSuggestion?.language ?: book.language.orEmpty())
     }
-    var tags by remember(book.id, initialSuggestion) {
-        mutableStateOf(initialSuggestion?.tags?.joinToString(", ") ?: book.tagsSummary)
+    var selectedTags by remember(book.id, initialSuggestion) {
+        mutableStateOf(
+            initialSuggestion?.tags?.let(::normalizeTags) ?: parseTagsSummary(book.tagsSummary)
+        )
+    }
+    var tagInput by remember(book.id, initialSuggestion) {
+        mutableStateOf("")
     }
     var isbn13 by remember(book.id, initialSuggestion) {
         mutableStateOf(initialSuggestion?.isbn13 ?: book.isbn13.orEmpty())
@@ -228,13 +244,35 @@ internal fun EditMetadataDialog(
                             modifier = Modifier.weight(0.75f),
                         )
                     }
-                    OutlinedTextField(
-                        value = tags,
-                        onValueChange = { tags = it },
-                        label = { Text("Tags (comma-separated)") },
-                        singleLine = true,
+                    MetadataTagsEditor(
+                        selectedTags = selectedTags,
+                        availableTags = availableTags,
+                        tagInput = tagInput,
                         enabled = !isSaving,
-                        modifier = Modifier.fillMaxWidth(),
+                        onTagInputChange = { updated ->
+                            if (',' in updated) {
+                                val lastComma = updated.lastIndexOf(',')
+                                val committed = updated.substring(0, lastComma)
+                                val remainder = updated.substring(lastComma + 1)
+                                selectedTags = addTagsFromInput(selectedTags, committed)
+                                tagInput = remainder.trimStart()
+                            } else {
+                                tagInput = updated
+                            }
+                        },
+                        onAddCurrentInput = {
+                            if (tagInput.isNotBlank()) {
+                                selectedTags = addTagsFromInput(selectedTags, tagInput)
+                                tagInput = ""
+                            }
+                        },
+                        onAddSuggestedTag = { suggested ->
+                            selectedTags = addTagsFromInput(selectedTags, suggested)
+                            tagInput = ""
+                        },
+                        onRemoveTag = { tag ->
+                            selectedTags = removeTag(selectedTags, tag)
+                        },
                     )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -324,6 +362,7 @@ internal fun EditMetadataDialog(
                                 validationError = "Title is required."
                                 return@Button
                             }
+                            val finalTags = addTagsFromInput(selectedTags, tagInput)
                             onSave(
                                 MetadataEditForm(
                                     title = title,
@@ -335,7 +374,7 @@ internal fun EditMetadataDialog(
                                     language = language,
                                     isbn13 = isbn13,
                                     isbn10 = isbn10,
-                                    tagsCsv = tags,
+                                    tags = finalTags,
                                     description = description,
                                     coverUrlToApply = if (applyCover) suggestionCoverUrl else null,
                                 )
@@ -344,6 +383,111 @@ internal fun EditMetadataDialog(
                     ) {
                         Text(if (isSaving) "Saving…" else "Save changes")
                     }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MetadataTagsEditor(
+    selectedTags: List<String>,
+    availableTags: List<String>,
+    tagInput: String,
+    enabled: Boolean,
+    onTagInputChange: (String) -> Unit,
+    onAddCurrentInput: () -> Unit,
+    onAddSuggestedTag: (String) -> Unit,
+    onRemoveTag: (String) -> Unit,
+) {
+    val suggestions = remember(availableTags, selectedTags, tagInput) {
+        filterTagSuggestions(
+            availableTags = availableTags,
+            selectedTags = selectedTags,
+            query = tagInput,
+        )
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = "Tags",
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        if (selectedTags.isNotEmpty()) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                selectedTags.forEach { tag ->
+                    InputChip(
+                        selected = false,
+                        onClick = { onRemoveTag(tag) },
+                        label = { Text(tag) },
+                        enabled = enabled,
+                        trailingIcon = {
+                            Icon(
+                                imageVector = Icons.Outlined.Close,
+                                contentDescription = "Remove $tag",
+                                modifier = Modifier.size(InputChipDefaults.IconSize),
+                            )
+                        },
+                    )
+                }
+            }
+        }
+
+        OutlinedTextField(
+            value = tagInput,
+            onValueChange = onTagInputChange,
+            label = { Text("Add tag") },
+            placeholder = { Text("Type a tag and tap +") },
+            singleLine = true,
+            enabled = enabled,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { onAddCurrentInput() }),
+            trailingIcon = {
+                IconButton(
+                    onClick = onAddCurrentInput,
+                    enabled = enabled && tagInput.isNotBlank(),
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Add,
+                        contentDescription = "Add tag",
+                    )
+                }
+            },
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        if (suggestions.isNotEmpty()) {
+            Text(
+                text = if (tagInput.isBlank()) "Existing tags" else "Matching tags",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                suggestions.forEach { suggestion ->
+                    SuggestionChip(
+                        onClick = { onAddSuggestedTag(suggestion) },
+                        label = { Text(suggestion) },
+                        enabled = enabled,
+                        icon = {
+                            Icon(
+                                imageVector = Icons.Outlined.Add,
+                                contentDescription = null,
+                                modifier = Modifier.size(SuggestionChipDefaults.IconSize),
+                            )
+                        },
+                    )
                 }
             }
         }

@@ -350,11 +350,12 @@ fun BookDetailScreen(
                 Text(book.description!!, style = MaterialTheme.typography.bodyMedium)
             }
 
-            if (book.tagsSummary.isNotBlank()) {
+            val tags = parseTagsSummary(book.tagsSummary)
+            if (tags.isNotEmpty()) {
                 HorizontalDivider()
                 Text("Tags", style = MaterialTheme.typography.titleMedium)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    book.tagsSummary.split(",").map { it.trim() }.filter { it.isNotEmpty() }.forEach { tag ->
+                    tags.forEach { tag ->
                         AssistChip(onClick = {}, label = { Text(tag) })
                     }
                 }
@@ -399,6 +400,7 @@ fun BookDetailScreen(
     if (showEditDialog && state.book != null) {
         EditMetadataDialog(
             book = state.book!!,
+            availableTags = state.availableTags,
             initialSuggestion = draftSuggestion,
             isSaving = state.isSavingMetadata,
             error = state.error,

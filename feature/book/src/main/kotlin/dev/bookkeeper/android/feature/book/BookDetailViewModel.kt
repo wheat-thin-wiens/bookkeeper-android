@@ -73,7 +73,7 @@ data class MetadataEditForm(
     val language: String,
     val isbn13: String,
     val isbn10: String,
-    val tagsCsv: String,
+    val tags: List<String>,
     val description: String,
     val coverUrlToApply: String? = null,
 )
@@ -95,6 +95,7 @@ data class BookDetailUiState(
     val newlyImportedHighlightIds: Set<String> = emptySet(),
     val allCategories: List<Shelf> = emptyList(),
     val bookCategoryIds: Set<String> = emptySet(),
+    val availableTags: List<String> = emptyList(),
     val isInReadingList: Boolean = false,
     val isAdmin: Boolean = false,
     val isDeleted: Boolean = false,
@@ -145,6 +146,7 @@ class BookDetailViewModel @Inject constructor(
 
     private val _allCategories = MutableStateFlow<List<Shelf>>(emptyList())
     private val _bookCategoryIds = MutableStateFlow<Set<String>>(emptySet())
+    private val _availableTags = MutableStateFlow<List<String>>(emptyList())
     private val _isInReadingList = MutableStateFlow(false)
     private val _isDeleted = MutableStateFlow(false)
 
@@ -191,15 +193,16 @@ class BookDetailViewModel @Inject constructor(
     }
 
     private val categoryAndListFlow = combine(
-        _allCategories,
+        combine(_allCategories, _availableTags) { categories, tags -> categories to tags },
         _bookCategoryIds,
         _isInReadingList,
         serverConfigStore.sessionMetadata,
         _isDeleted,
-    ) { categories, bookCategories, inReadingList, session, deleted ->
+    ) { (categories, tags), bookCategories, inReadingList, session, deleted ->
         CategoryAndSessionState(
             allCategories = categories,
             bookCategoryIds = bookCategories,
+            availableTags = tags,
             isInReadingList = inReadingList,
             isAdmin = session.userRole.equals("admin", ignoreCase = true),
             isDeleted = deleted,
@@ -263,6 +266,7 @@ class BookDetailViewModel @Inject constructor(
             newlyImportedHighlightIds = status.highlights.newlyImportedIds,
             allCategories = catSession.allCategories,
             bookCategoryIds = catSession.bookCategoryIds,
+            availableTags = catSession.availableTags,
             isInReadingList = catSession.isInReadingList,
             isAdmin = catSession.isAdmin,
             isDeleted = catSession.isDeleted,
@@ -340,6 +344,8 @@ class BookDetailViewModel @Inject constructor(
             if (readingListResult is ApiResult.Success) {
                 _isInReadingList.value = readingListResult.data.items.any { it.bookId == uuid }
             }
+
+            refreshAvailableTags()
 
             _isLoading.value = false
         }
@@ -583,7 +589,7 @@ class BookDetailViewModel @Inject constructor(
             _actionFlags.update { it.copy(isSavingMetadata = true) }
             _error.value = null
             val authors = splitCommaList(form.authorsCsv)
-            val tags = splitCommaList(form.tagsCsv)
+            val tags = normalizeTags(form.tags)
             val input = UpdateBookInput(
                 title = trimmedTitle,
                 subtitle = form.subtitle.trim().ifEmpty { null },
@@ -612,6 +618,7 @@ class BookDetailViewModel @Inject constructor(
                         }
                     }
                     bookDao.upsert(updatedBook.toBookEntity())
+                    refreshAvailableTags()
                     if (!coverFailed) {
                         _statusMessage.value = "Metadata saved"
                         onSuccess()
@@ -686,6 +693,7 @@ class BookDetailViewModel @Inject constructor(
                         }
                     }
                     bookDao.upsert(updatedBook.toBookEntity())
+                    refreshAvailableTags()
                     if (!coverFailed) {
                         _statusMessage.value = "Metadata updated"
                         clearMetadataSuggestions()
@@ -1032,6 +1040,13 @@ class BookDetailViewModel @Inject constructor(
         )
     }
 
+    private suspend fun refreshAvailableTags() {
+        val tagsResult = safeApiCall { api.listTags() }
+        if (tagsResult is ApiResult.Success) {
+            _availableTags.value = sortAvailableTags(tagsResult.data.items)
+        }
+    }
+
     private fun splitCommaList(value: String): List<String> =
         value.split(",").map { it.trim() }.filter { it.isNotEmpty() }
 
@@ -1087,6 +1102,7 @@ class BookDetailViewModel @Inject constructor(
     private data class CategoryAndSessionState(
         val allCategories: List<Shelf>,
         val bookCategoryIds: Set<String>,
+        val availableTags: List<String>,
         val isInReadingList: Boolean,
         val isAdmin: Boolean,
         val isDeleted: Boolean,
